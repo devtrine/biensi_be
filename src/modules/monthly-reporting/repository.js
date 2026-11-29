@@ -24,7 +24,8 @@ const getAllPeriods = async () => {
         { employeeSnaps: { some: {} } },
         { salesMonthly: { some: {} } },
         { attendanceAggregate: { some: {} } },
-        { spAggregateMonthly: { some: {} } }
+        { spAggregateMonthly: { some: {} } },
+        { productionMonthly: { isNot: null } }
       ]
     },
     orderBy: [{ year: 'desc' }, { month: 'desc' }]

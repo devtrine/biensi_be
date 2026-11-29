@@ -1189,13 +1189,14 @@ const year = parseInt(filters.year, 10) || new Date().getFullYear();
     throw new Error(`Data periode untuk ${month}-${year} belum tersedia di sistem.`);
   }
 
-  // Jalankan secara paralel (termasuk menarik ringkasan SP, Hubungan Industrial, Perizinan WLKP/PP/K3, & daftar tahun dinamis)
-  const [summaryData, storeData, turnoverData, industrialAndSp, availableYears] = await Promise.all([
+  // Jalankan secara paralel (termasuk menarik ringkasan SP, Hubungan Industrial, Perizinan WLKP/PP/K3, daftar tahun dinamis, & data produksi tahunan)
+  const [summaryData, storeData, turnoverData, industrialAndSp, availableYears, productionByYear] = await Promise.all([
     getDashboardSummary(period, scope),
     getStorePerformanceDashboard(period.id, year),
     getTurnoverDashboard(year, month, scope),
     repository.getIndustrialAndSpSummary(year, month, spYear),
-    repository.getAvailableYears()
+    repository.getAvailableYears(),
+    repository.getProductionByYear(year)
   ]);
 
   const monthlyResigned = turnoverData.data.overview.kpi.monthlyTurnover || 0;
@@ -1275,6 +1276,18 @@ const year = parseInt(filters.year, 10) || new Date().getFullYear();
     summaryData.demographics.headcountTrajectory = headcountTrajectory;
   }
 
+  const productionHistory = (productionByYear || [])
+    .filter(item => item.period)
+    .map(item => ({
+      id: item.id,
+      periodId: item.periodId,
+      year: item.period.year,
+      month: item.period.month,
+      productionQty: Number(item.productionQty || 0),
+      notes: item.notes || null
+    }))
+    .sort((a, b) => a.month - b.month);
+
   return {
     filters: { year, month, scope },
     availableYears,
@@ -1283,7 +1296,8 @@ const year = parseInt(filters.year, 10) || new Date().getFullYear();
     turnoverAndRetention: turnoverData.data,
     industrialAndSp,
     compliance: industrialAndSp.compliancePermits,
-    headcountTrajectory
+    headcountTrajectory,
+    productionHistory
   };
 };
 

@@ -172,6 +172,22 @@ const getProductionByPeriod = async (periodId, year = null, month = null) => {
   return null;
 };
 
+const getProductionByYear = async (year) => {
+  const numYear = parseInt(year, 10);
+  if (!Number.isInteger(numYear)) return [];
+  return await prisma.productionMonthly.findMany({
+    where: {
+      period: { year: numYear }
+    },
+    include: {
+      period: {
+        select: { id: true, year: true, month: true }
+      }
+    },
+    orderBy: [{ period: { month: 'asc' } }]
+  });
+};
+
 // Ambil Karyawan Toko
 const getActiveEmployeesForSnapshot = async () => {
   return await prisma.employee.findMany({
@@ -616,7 +632,8 @@ const getAvailableYears = async () => {
         { employeeSnaps: { some: {} } },
         { salesMonthly: { some: {} } },
         { attendanceAggregate: { some: {} } },
-        { spAggregateMonthly: { some: {} } }
+        { spAggregateMonthly: { some: {} } },
+        { productionMonthly: { isNot: null } }
       ]
     },
     select: { year: true },
@@ -651,6 +668,7 @@ module.exports = {
   getAttendanceBothScopes,
   getSalesByPeriod,
   getProductionByPeriod,
+  getProductionByYear,
   getActiveEmployeesForSnapshot,
   getTurnoverMovements,
   getExpiringContracts,
