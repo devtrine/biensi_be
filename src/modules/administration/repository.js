@@ -11,7 +11,7 @@ const buildDefaultPermissions = (preset) => {
     dashboard: { label: 'Dashboard Eksekutif & KPI', ...none },
     employees: { label: 'Data Demografi Karyawan', ...none },
     turnover: { label: 'Turnover & Movement', ...none },
-    productivity: { label: 'Produktivitas & Labour Cost', ...none },
+    productivity: { label: 'Produktivitas, Produksi & Labour Cost', ...none },
     attendance: { label: 'Tingkat Kehadiran', ...none },
     recruitment: { label: 'Rekrutmen & Man Power', ...none },
     disciplinary: { label: 'Surat Peringatan & Kasus', ...none },

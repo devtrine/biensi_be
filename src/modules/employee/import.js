@@ -7,6 +7,11 @@ const {
   sheetToMatrix,
   sheetToObjects
 } = require('../../utils/excelReader');
+const {
+  fetchPreviousMonthStores,
+  resolveDuplicateGroup,
+  normalizeOverrideMap
+} = require('../../utils/employeeDedup');
 
 const INDO_MONTH_TO_EN = {
   januari: 'January', jan: 'Jan',
@@ -247,9 +252,12 @@ const parseMonthYearValue = (rawMonth, rawYear, fallback) => {
   };
 };
 
-const processExcelImport = async (filePathOrWorkbook, originalFilename = '') => {
+const processExcelImport = async (filePathOrWorkbook, originalFilename = '', options = {}) => {
   const startedAt = new Date();
   const workbook = readWorkbookSafe(filePathOrWorkbook);
+  const overrideMap = options.selectedRowOverrides instanceof Map
+    ? options.selectedRowOverrides
+    : normalizeOverrideMap(options.selectedRowOverrides);
 
   // 1. Identifikasi sheet yang berisi data karyawan (HO & Toko)
   let targetSheets = workbook.SheetNames.filter(name => {
@@ -393,9 +401,75 @@ const processExcelImport = async (filePathOrWorkbook, originalFilename = '') => 
     };
   }
 
+  // Deduplikasi pintar per NIK + Periode (deteksi toko baru dari bulan lalu / override user,
+  // letakkan baris pemenang di akhir grup agar selalu menang saat upsert & snapshot, tanpa menjumlahkan gaji ganda)
+  const groupedByEmpPeriod = new Map();
+  for (const row of formattedData) {
+    const cleanNo = String(row.employeeNo || '').trim().replace(/^['"`\s]+/, '').toUpperCase();
+    const pKey = `${row.periodYear}-${String(row.periodMonth).padStart(2, '0')}`;
+    const k = `${cleanNo}|${pKey}`;
+    if (!groupedByEmpPeriod.has(k)) groupedByEmpPeriod.set(k, []);
+    groupedByEmpPeriod.get(k).push(row);
+  }
+
+  const multiStorePeriodEmpNos = new Map();
+  for (const group of groupedByEmpPeriod.values()) {
+    if (group.length < 2) continue;
+    const distinctStores = new Set(
+      group.map(g => String(g.storeName || '').replace(/\s+/g, ' ').trim().toUpperCase() || 'HO')
+    );
+    if (distinctStores.size < 2) continue;
+    const cleanNo = String(group[0].employeeNo || '').trim().replace(/^['"`\s]+/, '').toUpperCase();
+    const pKey = `${group[0].periodYear}-${String(group[0].periodMonth).padStart(2, '0')}`;
+    if (!multiStorePeriodEmpNos.has(pKey)) multiStorePeriodEmpNos.set(pKey, new Set());
+    multiStorePeriodEmpNos.get(pKey).add(cleanNo);
+  }
+
+  const prevStoreMap = await fetchPreviousMonthStores(prisma, multiStorePeriodEmpNos);
+
+  const resolvedFormattedData = [];
+  let storeTransferCount = 0;
+  let sameStoreDuplicateCount = 0;
+
+  for (const group of groupedByEmpPeriod.values()) {
+    if (group.length === 1) {
+      resolvedFormattedData.push(group[0]);
+      continue;
+    }
+
+    const firstRow = group[0];
+    const cleanNo = String(firstRow.employeeNo || '').trim().replace(/^['"`\s]+/, '').toUpperCase();
+    const pKey = `${firstRow.periodYear}-${String(firstRow.periodMonth).padStart(2, '0')}`;
+    const prevStoreKey = prevStoreMap.get(`${cleanNo}|${pKey}`) || null;
+    const overrideRowNum = overrideMap.get(`${cleanNo}|${pKey}`) ?? overrideMap.get(cleanNo) ?? null;
+
+    const dedupInput = group.map((g, idx) => ({
+      rowNum: g.rowNumber || idx + 1,
+      storeKey: String(g.storeName || '').replace(/\s+/g, ' ').trim().toUpperCase() || 'HO',
+      salaryVal: g.baseSalary,
+      raw: g
+    }));
+
+    const res = resolveDuplicateGroup(dedupInput, prevStoreKey, overrideRowNum);
+    if (res.kind === 'STORE_TRANSFER') storeTransferCount++;
+    else sameStoreDuplicateCount++;
+
+    group.forEach((g, idx) => {
+      if (idx !== res.winnerIdx) {
+        resolvedFormattedData.push(g);
+      }
+    });
+
+    const winnerRow = { ...group[res.winnerIdx] };
+    if (res.effectiveSalary !== null && (winnerRow.baseSalary === undefined || winnerRow.baseSalary === null || winnerRow.baseSalary === '' || Number(winnerRow.baseSalary) === 0)) {
+      winnerRow.baseSalary = res.effectiveSalary;
+    }
+    resolvedFormattedData.push(winnerRow);
+  }
+
   // Urutkan kronologis agar tabel master Employee selalu mencerminkan periode terbaru,
   // sementara setiap baris tetap menyimpan atribut historisnya masing-masing di row._resolved
-  const chronologicalRows = [...formattedData].sort(
+  const chronologicalRows = [...resolvedFormattedData].sort(
     (a, b) => (a.periodYear - b.periodYear) || (a.periodMonth - b.periodMonth)
   );
 
@@ -403,61 +477,68 @@ const processExcelImport = async (filePathOrWorkbook, originalFilename = '') => 
   const importResult = await repository.processBulkImport(chronologicalRows);
 
   // Auto-generate & timpa reporting periods & snapshots sesuai Bulan & Tahun di Excel secara aman terisolasi
-  const syncWarnings = await syncSnapshotsAfterEmployeeImport(formattedData);
+  const syncWarnings = await syncSnapshotsAfterEmployeeImport(resolvedFormattedData);
   if (syncWarnings.length > 0) {
     importResult.errorList.push(...syncWarnings);
   }
 
-  const firstPeriodRow = formattedData.find(r => r.periodYear && r.periodMonth);
+  const firstPeriodRow = resolvedFormattedData.find(r => r.periodYear && r.periodMonth);
   const targetYear = firstPeriodRow?.periodYear || new Date().getFullYear();
   const targetMonth = firstPeriodRow?.periodMonth || (new Date().getMonth() + 1);
   const safeFileName = originalFilename || 'demografi.xlsx';
   const loggedModules = [];
 
   if (importResult.sukses > 0) {
-    const hoRows = formattedData.filter(r => !r.storeName);
-    const storeRows = formattedData.filter(r => Boolean(r.storeName));
+    // Tentukan scope akhir per karyawan unik agar log ImportBatch sinkron dengan snapshot aktif
+    const finalRowByEmp = new Map();
+    for (const r of resolvedFormattedData) {
+      if (!r._resolved) continue;
+      const empIdKey = r._resolved.employeeId || String(r._resolved.employeeNo || r.employeeNo || '').trim().toUpperCase();
+      finalRowByEmp.set(empIdKey, r);
+    }
+
+    const hoRows = resolvedFormattedData.filter(r => !r.storeName);
+    const storeRows = resolvedFormattedData.filter(r => Boolean(r.storeName));
+    const uniqueHoSuccess = Array.from(finalRowByEmp.values()).filter(r => !r.storeName).length;
+    const uniqueStoreSuccess = Array.from(finalRowByEmp.values()).filter(r => Boolean(r.storeName)).length;
 
     if (hoRows.length > 0) {
-      const hoSuccess = hoRows.filter(r => r._resolved).length;
+      const hoFailed = hoRows.filter(r => !r._resolved).length;
       await logImportBatch({
         module: IMPORT_MODULES.DEMOGRAFI_HO,
         periodYear: targetYear,
         periodMonth: targetMonth,
         fileName: safeFileName,
         totalRows: hoRows.length,
-        successRows: hoSuccess,
-        failedRows: Math.max(0, hoRows.length - hoSuccess),
+        successRows: uniqueHoSuccess || hoRows.filter(r => r._resolved).length,
+        failedRows: hoFailed,
         startedAt
       });
       loggedModules.push(IMPORT_MODULES.DEMOGRAFI_HO);
     }
 
     if (storeRows.length > 0) {
-      const storeSuccess = storeRows.filter(r => r._resolved).length;
+      const storeFailed = storeRows.filter(r => !r._resolved).length;
       await logImportBatch({
         module: IMPORT_MODULES.DEMOGRAFI_STORE,
         periodYear: targetYear,
         periodMonth: targetMonth,
         fileName: safeFileName,
         totalRows: storeRows.length,
-        successRows: storeSuccess,
-        failedRows: Math.max(0, storeRows.length - storeSuccess),
+        successRows: uniqueStoreSuccess || storeRows.filter(r => r._resolved).length,
+        failedRows: storeFailed,
         startedAt
       });
       loggedModules.push(IMPORT_MODULES.DEMOGRAFI_STORE);
     }
   }
 
-  const empPeriodGroups = new Map();
-  for (const r of formattedData) {
-    if (!r._resolved) continue;
-    const empKey = `${String(r._resolved.employeeNo || r.employeeNo || '').trim().toUpperCase()}|${r.periodYear}-${r.periodMonth}`;
-    if (!empPeriodGroups.has(empKey)) empPeriodGroups.set(empKey, new Set());
-    empPeriodGroups.get(empKey).add(r.storeName || 'HO');
-  }
-  const uniqueHeadcount = empPeriodGroups.size;
-  const mutatedEmployeeCount = Array.from(empPeriodGroups.values()).filter(stores => stores.size >= 2).length;
+  const resolvedUniqueIds = new Set(
+    resolvedFormattedData
+      .filter(r => r._resolved)
+      .map(r => `${r._resolved.employeeId || String(r._resolved.employeeNo || r.employeeNo || '').trim().toUpperCase()}|${r.periodYear}-${r.periodMonth}`)
+  );
+  const uniqueHeadcount = resolvedUniqueIds.size;
 
   importResult.fileName = safeFileName;
   importResult.period = {
@@ -468,7 +549,10 @@ const processExcelImport = async (filePathOrWorkbook, originalFilename = '') => 
   };
   importResult.loggedModules = loggedModules;
   importResult.uniqueHeadcount = uniqueHeadcount;
-  importResult.mutatedEmployeeCount = mutatedEmployeeCount;
+  importResult.mutatedEmployeeCount = storeTransferCount;
+  importResult.storeTransferCount = storeTransferCount;
+  importResult.sameStoreDuplicateCount = sameStoreDuplicateCount;
+  importResult.duplicateEmployeeCount = storeTransferCount + sameStoreDuplicateCount;
 
   return importResult;
 };

@@ -11,6 +11,10 @@ const {
   summarizeDetectedPeriods,
   findDuplicateFileImports
 } = require('./importBatch');
+const {
+  fetchPreviousMonthStores,
+  resolveDuplicateGroup
+} = require('./employeeDedup');
 
 const VALIDATOR_TO_BATCH_MODULES = {
   employees: [IMPORT_MODULES.DEMOGRAFI_HO, IMPORT_MODULES.DEMOGRAFI_STORE],
@@ -579,56 +583,92 @@ const validateEmployees = async (workbook, fileName) => {
     });
   }
 
-  // Cek duplikat internal file (NIK + Scope + Toko + Periode sama; beda toko diizinkan untuk kasus mutasi)
-  const seenFile = new Map();
-  const nonDupFileRows = [];
-  for (const r of parsedRows) {
-    const key = `${r.empNo}|${r.scopeTag}|${r.store}|${r.periodKey}`;
-    if (seenFile.has(key)) {
-      const first = seenFile.get(key);
-      fileDuplicates.push(`${r.label} (NIK: ${r.empNo}, Toko: ${r.store || 'HO'}, Periode: ${r.periodKey}): Duplikat di dalam file dengan ${first.label}.`);
-      invalidRowLabels.add(r.label);
-    } else {
-      seenFile.set(key, r);
-      nonDupFileRows.push(r);
-    }
-  }
-
-  // Bangun ringkasan mutasi lintas toko (1 NIK muncul di >1 toko dalam bulan yang sama)
+  // Kelompokkan semua baris valid per NIK + Periode (izinkan >1 baris baik mutasi antar toko maupun baris ganda)
   const groupedByEmpPeriod = new Map();
-  for (const r of nonDupFileRows) {
+  for (const r of parsedRows) {
     const k = `${r.empNo}|${r.periodKey}`;
     if (!groupedByEmpPeriod.has(k)) groupedByEmpPeriod.set(k, []);
     groupedByEmpPeriod.get(k).push(r);
   }
-  const mutationItems = [];
-  let extraRowCount = 0;
+
+  // Ambil lokasi snapshot bulan sebelumnya khusus untuk NIK yang muncul di >1 toko berbeda
+  const multiStorePeriodEmpNos = new Map();
   for (const group of groupedByEmpPeriod.values()) {
     if (group.length < 2) continue;
     const distinctStores = new Set(group.map(g => g.store || 'HO'));
     if (distinctStores.size < 2) continue;
-    const finalRow = group[group.length - 1];
+    const pKey = group[0].periodKey;
+    if (!multiStorePeriodEmpNos.has(pKey)) multiStorePeriodEmpNos.set(pKey, new Set());
+    multiStorePeriodEmpNos.get(pKey).add(group[0].empNo);
+  }
+
+  const prevStoreMap = await fetchPreviousMonthStores(prisma, multiStorePeriodEmpNos);
+
+  const mutationItems = [];
+  const effectiveRows = [];
+  let extraRowCount = 0;
+  let storeTransferCount = 0;
+  let sameStoreDuplicateCount = 0;
+
+  for (const group of groupedByEmpPeriod.values()) {
+    if (group.length === 1) {
+      effectiveRows.push(group[0]);
+      continue;
+    }
+
+    const firstRow = group[0];
+    const prevStoreKey = prevStoreMap.get(`${firstRow.empNo}|${firstRow.periodKey}`) || null;
+    const dedupInput = group.map(g => ({
+      rowNum: g.rowNum,
+      storeKey: g.store || 'HO',
+      salaryVal: g.salaryNum,
+      raw: g
+    }));
+
+    const res = resolveDuplicateGroup(dedupInput, prevStoreKey, null);
+    const winnerRow = {
+      ...res.winner.raw,
+      salaryNum: res.effectiveSalary !== null ? res.effectiveSalary : res.winner.raw.salaryNum
+    };
+    effectiveRows.push(winnerRow);
+
+    if (res.kind === 'STORE_TRANSFER') storeTransferCount++;
+    else sameStoreDuplicateCount++;
+    extraRowCount += group.length - 1;
+
     const occurrences = group.map(g => ({
       rowNum: g.rowNum,
       sheetName: g.sheetName,
-      storeLabel: g.store || 'HO (Kantor Pusat)'
+      storeLabel: g.store || 'HO (Kantor Pusat)',
+      salaryNum: g.salaryNum
     }));
-    extraRowCount += group.length - 1;
+
+    const prevStoreLabel = prevStoreKey
+      ? (prevStoreKey === 'HO' ? 'HO (Kantor Pusat)' : prevStoreKey)
+      : null;
+
     mutationItems.push({
-      employeeNo: finalRow.empNo,
-      fullName: finalRow.fullName,
-      periodKey: finalRow.periodKey,
+      employeeNo: winnerRow.empNo,
+      fullName: winnerRow.fullName,
+      periodKey: winnerRow.periodKey,
+      kind: res.kind,
+      selectionReason: res.selectionReason,
+      previousMonthStore: prevStoreLabel,
       occurrences,
-      originStores: occurrences.slice(0, -1).map(o => o.storeLabel),
-      finalStore: finalRow.store || 'HO (Kantor Pusat)',
-      finalRowNum: finalRow.rowNum
+      originStores: occurrences.filter(o => o.rowNum !== winnerRow.rowNum).map(o => o.storeLabel),
+      finalStore: winnerRow.store || 'HO (Kantor Pusat)',
+      finalRowNum: winnerRow.rowNum
     });
   }
+
   const mutationSummary = mutationItems.length > 0
     ? {
-        totalValidRows: nonDupFileRows.length,
+        totalValidRows: parsedRows.length,
         uniqueHeadcount: groupedByEmpPeriod.size,
-        mutatedEmployeeCount: mutationItems.length,
+        mutatedEmployeeCount: storeTransferCount,
+        duplicateEmployeeCount: mutationItems.length,
+        storeTransferCount,
+        sameStoreDuplicateCount,
         extraRowCount,
         items: mutationItems
       }
@@ -640,8 +680,8 @@ const validateEmployees = async (workbook, fileName) => {
   };
 
   // Cek duplikat terhadap database (snapshot efektif periode + employee identik sudah ada di DB)
-  if (parsedRows.length > 0) {
-    const periodPairs = Array.from(new Set(parsedRows.map(r => `${r.year}-${r.month}`))).map(s => {
+  if (effectiveRows.length > 0) {
+    const periodPairs = Array.from(new Set(effectiveRows.map(r => `${r.year}-${r.month}`))).map(s => {
       const [y, m] = s.split('-').map(Number);
       return { year: y, month: m };
     });
@@ -651,7 +691,7 @@ const validateEmployees = async (workbook, fileName) => {
 
     if (dbPeriods.length > 0) {
       const periodIdByKey = new Map(dbPeriods.map(p => [`${p.year}-${String(p.month).padStart(2, '0')}`, p.id]));
-      const candidateNos = Array.from(new Set(parsedRows.flatMap(r => [r.empNo, `${r.empNo}-STR`, `${r.empNo}-HO`])));
+      const candidateNos = Array.from(new Set(effectiveRows.flatMap(r => [r.empNo, `${r.empNo}-STR`, `${r.empNo}-HO`])));
       const existingSnaps = await prisma.employeeMonthlySnapshot.findMany({
         where: {
           periodId: { in: dbPeriods.map(p => p.id) },
@@ -678,13 +718,6 @@ const validateEmployees = async (workbook, fileName) => {
         snapLookup.set(`${s.periodId}|${no}|${sc}`, s);
         snapLookup.set(`${s.periodId}|${baseNo}|${sc}`, s);
       }
-
-      // Gunakan baris terakhir per NIK + Scope + Periode (mengikuti aturan snapshot mutasi)
-      const effectiveRowsMap = new Map();
-      for (const r of parsedRows) {
-        effectiveRowsMap.set(`${r.empNo}|${r.scopeTag}|${r.periodKey}`, r);
-      }
-      const effectiveRows = Array.from(effectiveRowsMap.values());
 
       const matchedDbItems = [];
       for (const r of effectiveRows) {

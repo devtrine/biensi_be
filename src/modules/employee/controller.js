@@ -2,6 +2,7 @@ const fs = require('fs');
 const service = require('./service');
 const importService = require('./import');
 const { runDryRunOrGuard } = require('../../utils/importValidator');
+const { normalizeOverrideMap } = require('../../utils/employeeDedup');
 
 const getEmployees = async (req, res) => {
   try {
@@ -56,9 +57,17 @@ const importEmployees = async (req, res) => {
     const guard = await runDryRunOrGuard(req, res, 'employees');
     if (guard.handled) return;
 
-    const result = await importService.processExcelImport(guard.workbook || req.file.path, req.file.originalname);
-    const mutationInfo = result.mutatedEmployeeCount > 0
-      ? ` (${result.uniqueHeadcount} headcount aktif unik dari ${result.mutatedEmployeeCount} NIK mutasi)`
+    const selectedRowOverrides = normalizeOverrideMap(
+      req.body?.selectedRowOverrides ?? req.query?.selectedRowOverrides
+    );
+    const result = await importService.processExcelImport(
+      guard.workbook || req.file.path,
+      req.file.originalname,
+      { selectedRowOverrides }
+    );
+    const mergedCount = result.duplicateEmployeeCount ?? result.mutatedEmployeeCount ?? 0;
+    const mutationInfo = mergedCount > 0
+      ? ` (${result.uniqueHeadcount} karyawan unik aktif; ${mergedCount} NIK digabung otomatis)`
       : '';
 
     res.status(200).json({
@@ -71,7 +80,10 @@ const importEmployees = async (req, res) => {
         sukses: result.sukses,
         gagal: result.gagal,
         uniqueHeadcount: result.uniqueHeadcount ?? result.sukses,
-        mutatedEmployeeCount: result.mutatedEmployeeCount ?? 0
+        mutatedEmployeeCount: result.mutatedEmployeeCount ?? 0,
+        duplicateEmployeeCount: result.duplicateEmployeeCount ?? 0,
+        storeTransferCount: result.storeTransferCount ?? 0,
+        sameStoreDuplicateCount: result.sameStoreDuplicateCount ?? 0
       },
       errors: result.errorList
     });

@@ -4,6 +4,10 @@ const { isSuperAdminRole } = require('../../middleware/auth');
 // hak akses via controller karena di kompres jadi 1 endpoint
 const REDACTION_MAP = {
   productivity: [
+    'productionHistory',
+    'summary.productivity.productionProductivity',
+    'summary.productivity.totalSales',
+    'summary.productivity.revenuePerFte',
     'summary.productivity.totalBudgetCost',
     'summary.productivity.totalActualCost',
     'summary.productivity.labourCostRatio',
@@ -13,12 +17,18 @@ const REDACTION_MAP = {
     'summary.productivity.costByDepartment',
     'summary.productivity.costByEmploymentType',
     'summary.scopeBreakdown.*.budgetBreakdown',
+    'summary.scopeBreakdown.*.productivity.revenuePerFte',
     'summary.scopeBreakdown.*.productivity.budgetCost',
     'summary.scopeBreakdown.*.productivity.actualCost',
     'summary.scopeBreakdown.*.productivity.labourCostRatio',
     'summary.scopeBreakdown.*.productivity.payrollMultiplier',
     'summary.scopeBreakdown.*.productivity.avgEmploymentCost',
+    'storePerformance.overview',
     'storePerformance.costRatioByStoreType',
+    'storePerformance.storeLeaderboard.*.netSales',
+    'storePerformance.storeLeaderboard.*.targetSales',
+    'storePerformance.storeLeaderboard.*.achievement',
+    'storePerformance.storeLeaderboard.*.revenuePerFte',
     'storePerformance.storeLeaderboard.*.labourCost',
     'storePerformance.storeLeaderboard.*.labourCostRatio'
   ],
@@ -46,8 +56,25 @@ const REDACTION_MAP = {
     'compliance',
     'industrialAndSp.compliancePermits'
   ],
+  recruitment: [
+    'recruitment'
+  ],
   employees: [
+    'headcountTrajectory',
+    'summary.headcountTrajectory',
+    'summary.demographics.headcountTrajectory',
+    'summary.demographics.totalHeadcount',
+    'summary.demographics.hqHeadcount',
+    'summary.demographics.storeHeadcount',
+    'summary.demographics.avgAgeAtPeriod',
+    'summary.demographics.avgTenureYears',
+    'summary.demographics.leaderToStaffRatio',
     'summary.demographics.distribution',
+    'summary.scopeBreakdown.*.headcount',
+    'summary.scopeBreakdown.*.avgAge',
+    'summary.scopeBreakdown.*.avgTenure',
+    'summary.scopeBreakdown.*.leaderToStaffRatio',
+    'summary.scopeBreakdown.*.bpjs',
     'summary.scopeBreakdown.*.byGender',
     'summary.scopeBreakdown.*.byAgeBracket',
     'summary.scopeBreakdown.*.byTenureBracket',
@@ -55,7 +82,8 @@ const REDACTION_MAP = {
     'summary.scopeBreakdown.*.byEmployeeLevel',
     'summary.scopeBreakdown.*.byEmployeeLevel14',
     'summary.scopeBreakdown.*.byEmploymentStandard',
-    'summary.scopeBreakdown.*.byPositionGroup'
+    'summary.scopeBreakdown.*.byPositionGroup',
+    'industrialAndSp.overdueContracts'
   ]
 };
 // ==============================================================================
