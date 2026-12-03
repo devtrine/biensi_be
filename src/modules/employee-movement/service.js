@@ -1,7 +1,8 @@
 const repository = require('./repository');
 const { readWorkbookSafe, sheetToMatrix, sheetToObjects } = require('../../utils/excelReader');
+const { MONTH_MAP } = require('../../utils/importValidator');
 
-// Abuat baca Data Excel maupun String Tanggal ("26 Des 2025", "15 Jul 2026") biar bisa disimpan dengan Type data DateTime
+// Buat baca Data Excel maupun String Tanggal ("26 Des 2025", "15 Jul 2026") biar bisa disimpan dengan Type data DateTime
 const excelDateToJSDate = (serial) => {
   if (!serial) return null;
   if (serial instanceof Date) return isNaN(serial.getTime()) ? null : serial;
@@ -15,7 +16,7 @@ const excelDateToJSDate = (serial) => {
 
   const monthMap = {
     januari: 'January', jan: 'Jan',
-    februari: 'February', feb: 'Feb',
+    februari: 'February', feb: 'Feb', peb: 'Feb',
     maret: 'March', mar: 'Mar',
     april: 'April', apr: 'Apr',
     mei: 'May',
@@ -35,6 +36,24 @@ const excelDateToJSDate = (serial) => {
 
   const date = new Date(str);
   return isNaN(date.getTime()) ? null : date;
+};
+
+const parseMonthFromMap = (val) => {
+  if (val === null || val === undefined || String(val).trim() === '') return null;
+  const num = Number(val);
+  if (!Number.isNaN(num) && num >= 1 && num <= 12) return Math.floor(num);
+  return MONTH_MAP[String(val).trim().toLowerCase()] || null;
+};
+
+const extractCalendarDateParts = (dateObj) => {
+  const shifted = dateObj.getUTCHours() >= 12
+    ? new Date(dateObj.getTime() + 12 * 60 * 60 * 1000)
+    : dateObj;
+  return {
+    year: shifted.getUTCFullYear(),
+    month: shifted.getUTCMonth() + 1,
+    iso: shifted.toISOString().slice(0, 10)
+  };
 };
 
 const getValue = (row, targetKey) => {
@@ -151,7 +170,8 @@ const importBulkMovement = async (filePathOrWorkbook) => {
 
     if (isNewTurnoverFormat) {
       rawExcelData = sheetToObjects(workbook.Sheets[sheetName], headerRowIndex);
-      const mappedData = rawExcelData.map(row => {
+      const mappedData = rawExcelData.map((row, idx) => {
+        const excelRow = typeof row.__rowNum__ === 'number' ? row.__rowNum__ + 1 : headerRowIndex + 2 + idx;
         const reason = String(
           getValue(row, 'kategoriphk') ||
           getValue(row, 'alasankeluar') ||
@@ -169,6 +189,10 @@ const importBulkMovement = async (filePathOrWorkbook) => {
         const storeName = getValue(row, 'namatoko') || getValue(row, 'showroom/counter') || getValue(row, 'showroom') || getValue(row, 'toko');
         const region = getValue(row, 'arearegional') || getValue(row, 'area') || getValue(row, 'regional');
         return {
+          _sheetName: sheetName,
+          _excelRow: excelRow,
+          _rawYear: getValue(row, 'tahun') || getValue(row, 'year'),
+          _rawMonth: getValue(row, 'bulan') || getValue(row, 'month') || getValue(row, 'periode'),
           employeeNo: getValue(row, 'nikkaryawan') || getValue(row, 'nik') || getValue(row, 'employeeno') || null,
           employeeName: getValue(row, 'namakaryawan'),
           divisionName: getValue(row, 'divisi'),
@@ -207,11 +231,11 @@ const importBulkMovement = async (filePathOrWorkbook) => {
       const dataStartRow = isTwoRowHeader ? headerRowIndex + 2 : headerRowIndex + 1;
       for (let r = dataStartRow; r < rawMatrix.length; r++) {
         const rowArr = rawMatrix[r] || [];
-        let rowObj = {};
+        let rowObj = { __excelRow: r + 1 };
         for (let c = 0; c < cleanHeaders.length; c++) {
           if (cleanHeaders[c]) rowObj[cleanHeaders[c]] = rowArr[c];
         }
-        if (Object.keys(rowObj).length > 0) rawExcelData.push(rowObj);
+        if (Object.keys(rowObj).length > 1) rawExcelData.push(rowObj);
       }
 
       const mappedData = rawExcelData.map(row => {
@@ -223,6 +247,10 @@ const importBulkMovement = async (filePathOrWorkbook) => {
           getValue(row, 'tglresign')
         );
         return {
+          _sheetName: sheetName,
+          _excelRow: row.__excelRow,
+          _rawYear: getValue(row, 'tahun') || getValue(row, 'year'),
+          _rawMonth: getValue(row, 'bulan') || getValue(row, 'month') || getValue(row, 'periode'),
           employeeNo: getValue(row, 'employeeno') || getValue(row, 'nik') || getValue(row, 'nikkaryawan') || null,
           region: getValue(row, 'arearegional') || getValue(row, 'regional'),
           asstHead: getValue(row, 'assthead'),
@@ -241,7 +269,8 @@ const importBulkMovement = async (filePathOrWorkbook) => {
     } else if (isFormatHO) {
       rawExcelData = sheetToObjects(workbook.Sheets[sheetName], headerRowIndex);
 
-      const mappedData = rawExcelData.map(row => {
+      const mappedData = rawExcelData.map((row, idx) => {
+        const excelRow = typeof row.__rowNum__ === 'number' ? row.__rowNum__ + 1 : headerRowIndex + 2 + idx;
         const reason = String(getValue(row, 'kategoriphk') || getValue(row, 'alasankeluar') || getValue(row, 'alasan') || 'LAINNYA').trim().toUpperCase();
         const moveDate = excelDateToJSDate(
           getValue(row, 'tanggalresign/habiskontrak') ||
@@ -250,6 +279,10 @@ const importBulkMovement = async (filePathOrWorkbook) => {
           getValue(row, 'tglresign')
         );
         return {
+          _sheetName: sheetName,
+          _excelRow: excelRow,
+          _rawYear: getValue(row, 'tahun') || getValue(row, 'year'),
+          _rawMonth: getValue(row, 'bulan') || getValue(row, 'month') || getValue(row, 'periode'),
           employeeNo: getValue(row, 'employeeno') || getValue(row, 'nik') || getValue(row, 'nikkaryawan') || null,
           employeeName: getValue(row, 'namakaryawan'),
           divisionName: getValue(row, 'divisi'),
@@ -277,7 +310,35 @@ const importBulkMovement = async (filePathOrWorkbook) => {
     throw new Error("Tidak ada data valid yang bisa dibaca. Pastikan Excel mengandung kolom 'NAMA KARYAWAN'.");
   }
 
-  return await repository.processBulkMovement(finalData);
+  // [STRICT PERIOD CHECK] Tolak jika kolom TAHUN/BULAN tidak sesuai dengan TANGGAL RESIGN/HABIS KONTRAK
+  const periodErrors = [];
+  for (const item of finalData) {
+    const { year: actualYear, month: actualMonth, iso } = extractCalendarDateParts(item.movementDate);
+    const parsedYear = item._rawYear ? parseInt(String(item._rawYear).trim(), 10) : NaN;
+    const parsedMonth = parseMonthFromMap(item._rawMonth);
+
+    const yearMismatch = !Number.isNaN(parsedYear) && parsedYear !== actualYear;
+    const monthMismatch = parsedMonth !== null && parsedMonth !== actualMonth;
+
+    if (yearMismatch || monthMismatch) {
+      const periodeExcel = `${item._rawMonth || '-'}${item._rawYear ? ` ${item._rawYear}` : ''}`.trim();
+      periodErrors.push(
+        `Sheet '${item._sheetName}' Baris ${item._excelRow} (${item.employeeName}${item.employeeNo ? ` - ${item.employeeNo}` : ''}): Kolom periode "${periodeExcel}" tidak sesuai dengan Tanggal Resign "${iso}" (${String(actualMonth).padStart(2, '0')}/${actualYear}).`
+      );
+    }
+  }
+
+  if (periodErrors.length > 0) {
+    const preview = periodErrors.slice(0, 10).join('\n');
+    const extra = periodErrors.length > 10 ? `\n...dan ${periodErrors.length - 10} baris lainnya.` : '';
+    const err = new Error(`Validasi periode gagal:\n${preview}${extra}`);
+    err.statusCode = 400;
+    err.rowErrors = periodErrors;
+    throw err;
+  }
+
+  const cleanData = finalData.map(({ _sheetName, _excelRow, _rawYear, _rawMonth, ...rest }) => rest);
+  return await repository.processBulkMovement(cleanData);
 };
 
 function isSecondRowHeader(isSecondRowBlank, hasMergedReasonSubHeader) {
@@ -318,8 +379,6 @@ const getTurnoverDashboard = async (year, month) => {
     const type = m.movementType;
     const reason = (m.reasonCategory || 'LAINNYA').toUpperCase();
 
-    // ✅ PERBAIKAN: Jika position null (karena di Excel Turnover tidak ada kolom jabatan),
-    // gunakan nama Departemen (HO) atau StoreType (Toko) agar tidak muncul "Unknown: 491"!
     const posName = m.employee?.position?.name || m.department?.name || m.store?.storeType || 'Retail Associate';
 
     if (type === 'VOLUNTARY') voluntaryCount++;

@@ -884,20 +884,50 @@ const validateMovement = async (workbook, fileName) => {
         }
       }
 
-      const pKey = `${moveDateRes.date.getUTCFullYear()}-${String(moveDateRes.date.getUTCMonth() + 1).padStart(2, '0')}`;
-      detectedPeriods.add(pKey);
+      const actualYear = moveDateRes.date.getUTCFullYear();
+      const actualMonth = moveDateRes.date.getUTCMonth() + 1;
 
+      // [STRICT PERIOD CHECK] Cocokkan kolom BULAN & TAHUN terhadap TANGGAL RESIGN/HABIS KONTRAK
       const rawBulan = getRowVal(row, 'bulan', 'month', 'periode');
       const rawTahun = getRowVal(row, 'tahun', 'year');
+
       if (rawBulan) {
         const colPeriod = parseMonthYearStrict(rawBulan, rawTahun, {
-          year: moveDateRes.date.getUTCFullYear(),
-          month: moveDateRes.date.getUTCMonth() + 1,
+          year: actualYear,
+          month: actualMonth,
         });
-        if (colPeriod.valid && colPeriod.year && colPeriod.month) {
-          detectedPeriods.add(`${colPeriod.year}-${String(colPeriod.month).padStart(2, '0')}`);
+
+        if (!colPeriod.valid) {
+          rowErrors.push(`${label} (${nameClean}): Format kolom Bulan/Tahun tidak valid ("${rawBulan}${rawTahun ? ` ${rawTahun}` : ''}").`);
+          return;
+        }
+
+        if (colPeriod.year && colPeriod.month && (colPeriod.year !== actualYear || colPeriod.month !== actualMonth)) {
+          const periodeExcel = `${String(rawBulan).trim()}${rawTahun ? ` ${String(rawTahun).trim()}` : ''}`;
+          const actualIndoKey = Object.keys(INDO_MONTH_TO_EN).find(
+            k => MONTH_MAP[k] === actualMonth && k.length > 3
+          );
+          const actualMonthLabel = actualIndoKey
+            ? actualIndoKey.charAt(0).toUpperCase() + actualIndoKey.slice(1)
+            : String(actualMonth).padStart(2, '0');
+
+          rowErrors.push(
+            `${label} (${nameClean}${empNoClean ? ` - ${empNoClean}` : ''}): Kolom periode tertulis "${periodeExcel}", tetapi Tanggal Resign tercatat "${isoDateKey(moveDateRes.date)}" (${actualMonthLabel} ${actualYear}).`
+          );
+          return;
+        }
+      } else if (rawTahun) {
+        const parsedYearOnly = parseInt(String(rawTahun).trim(), 10);
+        if (!Number.isNaN(parsedYearOnly) && parsedYearOnly !== actualYear) {
+          rowErrors.push(
+            `${label} (${nameClean}${empNoClean ? ` - ${empNoClean}` : ''}): Kolom Tahun tertulis "${parsedYearOnly}", tetapi Tanggal Resign tercatat "${isoDateKey(moveDateRes.date)}" (${actualYear}).`
+          );
+          return;
         }
       }
+
+      const pKey = `${actualYear}-${String(actualMonth).padStart(2, '0')}`;
+      detectedPeriods.add(pKey);
 
       parsedRows.push({
         label,
@@ -2338,5 +2368,6 @@ const runDryRunOrGuard = async (req, res, moduleKey) => {
 
 module.exports = {
   validateImportFile,
-  runDryRunOrGuard
+  runDryRunOrGuard,
+  MONTH_MAP
 };
