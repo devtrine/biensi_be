@@ -79,7 +79,11 @@ const uploadBulkMovement = async (req, res) => {
       errors: result.errorList
     });
   } catch (error) {
-    res.status(error.statusCode || 400).json({ success: false, message: error.message });
+    res.status(error.statusCode || 400).json({
+      success: false,
+      message: error.message,
+      ...(Array.isArray(error.rowErrors) && error.rowErrors.length > 0 ? { errors: error.rowErrors } : {})
+    });
   } finally {
     if (req.file && fs.existsSync(req.file.path)) {
       try { fs.unlinkSync(req.file.path); } catch (e) {}

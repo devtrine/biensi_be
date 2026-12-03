@@ -905,7 +905,7 @@ const validateMovement = async (workbook, fileName) => {
         if (colPeriod.year && colPeriod.month && (colPeriod.year !== actualYear || colPeriod.month !== actualMonth)) {
           const periodeExcel = `${String(rawBulan).trim()}${rawTahun ? ` ${String(rawTahun).trim()}` : ''}`;
           const actualIndoKey = Object.keys(INDO_MONTH_TO_EN).find(
-            k => MONTH_MAP[k] === actualMonth && k.length > 3
+            k => MONTH_MAP[k] === actualMonth && (k.length > 3 || k === 'mei')
           );
           const actualMonthLabel = actualIndoKey
             ? actualIndoKey.charAt(0).toUpperCase() + actualIndoKey.slice(1)
