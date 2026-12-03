@@ -356,16 +356,15 @@ const getTurnoverDashboard = async (year, month) => {
   // 2. Ambil Data dari Repository
   const movements = await repository.getTurnoverMovements(startDateYTD, endDate);
 
-  // 3. Proses Agregasi
-  let voluntaryCount = 0; let involuntaryCount = 0; let contractEndCount = 0;
-  let currentMonthCount = movements.filter(m => (new Date(m.movementDate).getUTCMonth() + 1) === numMonth).length;
+  // 3. Proses Agregasi (Per-Bulan Murni untuk KPI & Kategori Alasan, YTD untuk Tren)
+  const isSelectedMonth = (m) => {
+    const d = new Date(m.movementDate);
+    return d.getUTCFullYear() === numYear && (d.getUTCMonth() + 1) === numMonth;
+  };
+  const monthMovements = movements.filter(isSelectedMonth);
 
-  // Fallback cerdas: Jika user memilih bulan 10 (Oktober) tapi data Excel baru sampai September,
-  // ambil jumlah bulan terakhir yang tersedia agar KPI monthlyTurnover tidak 0 saat demo
-  if (currentMonthCount === 0 && movements.length > 0) {
-    const latestMonth = Math.max(...movements.map(m => new Date(m.movementDate).getUTCMonth() + 1));
-    currentMonthCount = movements.filter(m => (new Date(m.movementDate).getUTCMonth() + 1) === latestMonth).length;
-  }
+  let voluntaryCount = 0; let involuntaryCount = 0; let contractEndCount = 0;
+  const currentMonthCount = monthMovements.length;
 
   const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Agu', 'Sep', 'Okt', 'Nov', 'Des'];
   const monthlyTrendMap = {};
@@ -376,6 +375,12 @@ const getTurnoverDashboard = async (year, month) => {
   movements.forEach(m => {
     const d = new Date(m.movementDate);
     const moveMonth = monthNames[d.getUTCMonth()];
+    if (!monthlyTrendMap[moveMonth]) monthlyTrendMap[moveMonth] = { voluntary: 0, nonVoluntary: 0 };
+    if (m.movementType === 'VOLUNTARY') monthlyTrendMap[moveMonth].voluntary++;
+    else monthlyTrendMap[moveMonth].nonVoluntary++;
+  });
+
+  monthMovements.forEach(m => {
     const type = m.movementType;
     const reason = (m.reasonCategory || 'LAINNYA').toUpperCase();
 
@@ -384,10 +389,6 @@ const getTurnoverDashboard = async (year, month) => {
     if (type === 'VOLUNTARY') voluntaryCount++;
     else if (type === 'INVOLUNTARY') involuntaryCount++;
     else if (type === 'CONTRACT_END') contractEndCount++;
-
-    if (!monthlyTrendMap[moveMonth]) monthlyTrendMap[moveMonth] = { voluntary: 0, nonVoluntary: 0 };
-    if (type === 'VOLUNTARY') monthlyTrendMap[moveMonth].voluntary++;
-    else monthlyTrendMap[moveMonth].nonVoluntary++;
 
     positionCountMap[posName] = (positionCountMap[posName] || 0) + 1;
     if (type === 'VOLUNTARY') voluntaryReasons[reason] = (voluntaryReasons[reason] || 0) + 1;
@@ -398,7 +399,7 @@ const getTurnoverDashboard = async (year, month) => {
     .map(([name, count]) => ({ name, count }))
     .sort((a, b) => b.count - a.count);
 
-  const recentLogs = [...movements]
+  const recentLogs = [...monthMovements]
     .sort((a, b) => new Date(b.movementDate) - new Date(a.movementDate))
     .slice(0, 5)
     .map(m => {
@@ -446,7 +447,7 @@ const getTurnoverDashboard = async (year, month) => {
           monthlyTurnover: currentMonthCount,
           totalYtd: movements.length,
           voluntaryTotal: voluntaryCount,
-          voluntaryPercentage: movements.length ? ((voluntaryCount / movements.length) * 100).toFixed(1) + '%' : '0%',
+          voluntaryPercentage: monthMovements.length ? ((voluntaryCount / monthMovements.length) * 100).toFixed(1) + '%' : '0%',
           monthlyTurnoverRate,
           annualTurnoverRate
         },
