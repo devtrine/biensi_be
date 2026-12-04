@@ -876,10 +876,14 @@ const validateMovement = async (workbook, fileName) => {
         rowErrors.push(`${label} (${nameClean}): Tanggal Masuk Kerja tidak valid ("${joinRes.raw}").`);
       }
 
-      const rawTipe = getRowVal(row, 'tipeturnover', 'jeniskaryawankeluar', 'jenispemisahankaryawan');
+      const rawTipe = getRowVal(row, 'tipeturnover', 'jeniskaryawankeluar', 'kategoripemisahankaryawan', 'jenispemisahankaryawan');
       if (rawTipe) {
-        const t = String(rawTipe).trim().toUpperCase();
-        if (!['VOLUNTARY', 'INVOLUNTARY', 'NON', 'PHK', 'KONTRAK'].some(k => t.includes(k))) {
+        const t = String(rawTipe).replace(/\u00A0/g, ' ').trim().toUpperCase();
+        const validTypeKeywords = [
+          'VOLUNTARY', 'INVOLUNTARY', 'NON', 'PHK', 'KONTRAK', 'PKWT',
+          'RESIGN', 'PENGUNDURAN', 'LAYOFF', 'TERMINATION', 'CONTRACT', 'EFISIENSI'
+        ];
+        if (!validTypeKeywords.some(k => t.includes(k))) {
           rowErrors.push(`${label} (${nameClean}): Tipe Turnover "${rawTipe}" tidak dikenali (kemungkinan typo; gunakan Voluntary / Involuntary).`);
         }
       }

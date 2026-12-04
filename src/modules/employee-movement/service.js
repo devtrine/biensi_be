@@ -2,17 +2,51 @@ const repository = require('./repository');
 const { readWorkbookSafe, sheetToMatrix, sheetToObjects } = require('../../utils/excelReader');
 const { MONTH_MAP } = require('../../utils/importValidator');
 
-// Buat baca Data Excel maupun String Tanggal ("26 Des 2025", "15 Jul 2026") biar bisa disimpan dengan Type data DateTime
+// Buat baca Data Excel maupun String Tanggal ("26 Des 2025", "15/07/2026", "2025-05-01") ke UTC 12:00:00 agar bebas geser timezone @db.Date
 const excelDateToJSDate = (serial) => {
-  if (!serial) return null;
-  if (serial instanceof Date) return isNaN(serial.getTime()) ? null : serial;
-  if (typeof serial === 'number') {
-    const d = new Date(Math.round((serial - 25569) * 86400 * 1000));
-    return isNaN(d.getTime()) ? null : d;
+  if (serial === undefined || serial === null || serial === '') return null;
+
+  if (serial instanceof Date) {
+    if (isNaN(serial.getTime())) return null;
+    const useUtc = serial.getUTCHours() === 0 && serial.getUTCMinutes() === 0;
+    const y = useUtc ? serial.getUTCFullYear() : serial.getFullYear();
+    const m = useUtc ? serial.getUTCMonth() : serial.getMonth();
+    const d = useUtc ? serial.getUTCDate() : serial.getDate();
+    if (y < 1940 || y > 2100) return null;
+    return new Date(Date.UTC(y, m, d, 12, 0, 0));
   }
 
-  let str = String(serial).trim();
-  if (!str || str === '-') return null;
+  if (typeof serial === 'number') {
+    if (serial < 15000 || serial > 80000) return null;
+    const d = new Date(Math.round((serial - 25569) * 86400 * 1000));
+    if (isNaN(d.getTime()) || d.getUTCFullYear() < 1940 || d.getUTCFullYear() > 2100) return null;
+    return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 12, 0, 0));
+  }
+
+  let str = String(serial).replace(/\u00A0/g, ' ').trim();
+  if (!str || str === '-' || str === '0') return null;
+
+  // Format DD/MM/YYYY atau DD-MM-YYYY
+  const dmyMatch = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})$/);
+  if (dmyMatch) {
+    const day = parseInt(dmyMatch[1], 10);
+    const month = parseInt(dmyMatch[2], 10);
+    const year = parseInt(dmyMatch[3], 10);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1940 || year > 2100) return null;
+    const d = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+    return (d.getUTCMonth() === month - 1 && d.getUTCDate() === day) ? d : null;
+  }
+
+  // Format ISO YYYY-MM-DD atau YYYY/MM/DD
+  const isoMatch = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
+  if (isoMatch) {
+    const year = parseInt(isoMatch[1], 10);
+    const month = parseInt(isoMatch[2], 10);
+    const day = parseInt(isoMatch[3], 10);
+    if (month < 1 || month > 12 || day < 1 || day > 31 || year < 1940 || year > 2100) return null;
+    const d = new Date(Date.UTC(year, month - 1, day, 12, 0, 0));
+    return (d.getUTCMonth() === month - 1 && d.getUTCDate() === day) ? d : null;
+  }
 
   const monthMap = {
     januari: 'January', jan: 'Jan',
@@ -33,20 +67,23 @@ const excelDateToJSDate = (serial) => {
     const regex = new RegExp(`\\b${indo}\\b`, 'ig');
     str = str.replace(regex, monthMap[indo]);
   });
+  str = str.replace(/^(\d{1,2})[-/\s]([A-Za-z]{3})[-/\s](\d{2})$/, '$1 $2 20$3');
 
   const date = new Date(str);
-  return isNaN(date.getTime()) ? null : date;
+  if (isNaN(date.getTime()) || date.getFullYear() < 1940 || date.getFullYear() > 2100) return null;
+  return new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate(), 12, 0, 0));
 };
 
 const parseMonthFromMap = (val) => {
-  if (val === null || val === undefined || String(val).trim() === '') return null;
-  const num = Number(val);
+  if (val === null || val === undefined || String(val).replace(/\u00A0/g, ' ').trim() === '') return null;
+  const clean = String(val).replace(/\u00A0/g, ' ').trim();
+  const num = Number(clean);
   if (!Number.isNaN(num) && num >= 1 && num <= 12) return Math.floor(num);
-  return MONTH_MAP[String(val).trim().toLowerCase()] || null;
+  return MONTH_MAP[clean.toLowerCase()] || null;
 };
 
 const extractCalendarDateParts = (dateObj) => {
-  const shifted = dateObj.getUTCHours() >= 12
+  const shifted = dateObj.getUTCHours() >= 18
     ? new Date(dateObj.getTime() + 12 * 60 * 60 * 1000)
     : dateObj;
   return {
@@ -57,9 +94,41 @@ const extractCalendarDateParts = (dateObj) => {
 };
 
 const getValue = (row, targetKey) => {
-  const target = targetKey.replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
-  const exactKey = Object.keys(row).find(key => key.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() === target);
-  return exactKey ? row[exactKey] : undefined;
+  if (!row || typeof row !== 'object') return undefined;
+  const target = targetKey.replace(/\u00A0/g, ' ').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+  let fallbackKey = null;
+  for (const key of Object.keys(row)) {
+    const norm = key.replace(/\u00A0/g, ' ').replace(/[^a-zA-Z0-9]/g, '').toLowerCase();
+    if (norm === target) {
+      if (fallbackKey === null) fallbackKey = key;
+      const val = row[key];
+      if (val !== undefined && val !== null && String(val).replace(/\u00A0/g, ' ').trim() !== '') {
+        return val;
+      }
+    }
+  }
+  return fallbackKey !== null ? row[fallbackKey] : undefined;
+};
+
+const MOVEMENT_TYPE_LABELS = new Set([
+  'VOLUNTARY',
+  'INVOLUNTARY',
+  'NONVOLUNTARY',
+  'NON-VOLUNTARY',
+  'NON VOLUNTARY',
+  'SUKARELA',
+  'PERUSAHAAN',
+  '-'
+]);
+
+const cleanLabelUpper = (val) => {
+  if (val === undefined || val === null) return '';
+  return String(val).replace(/\u00A0/g, ' ').trim().replace(/\s+/g, ' ').toUpperCase();
+};
+
+const isMovementTypeLabel = (val) => {
+  const clean = cleanLabelUpper(val);
+  return !clean || MOVEMENT_TYPE_LABELS.has(clean);
 };
 
 const getValContaining = (row, ...substrings) => {
@@ -83,23 +152,88 @@ const determineReasonToko = (row) => {
 };
 
 const getMovementType = (reason) => {
-  if (!reason) return 'VOLUNTARY';
-  const involuntaryReasons = ['PHK', 'HABIS KONTRAK', 'CLOSING TOKO', 'RESIGN KASUS', 'EFISIENSI'];
-  const isInv = involuntaryReasons.some(inv => reason.toUpperCase().includes(inv));
+  const r = cleanLabelUpper(reason);
+  if (!r) return 'VOLUNTARY';
+  const involuntaryReasons = [
+    'INVOLUNTARY', 'NONVOLUNTARY', 'NON-VOLUNTARY', 'NON VOLUNTARY',
+    'PHK', 'LAYOFF', 'TERMINATION', 'CONTRACT EXPIRATION',
+    'HABIS KONTRAK', 'PKWT BERAKHIR', 'PKWT FREELANCE BERAKHIR',
+    'BERAKHIRNYA JANGKA WAKTU KONTRAK', 'CLOSING TOKO', 'RESIGN KASUS',
+    'EFISIENSI', 'PELANGGARAN'
+  ];
+  const isInv = involuntaryReasons.some(inv => r.includes(inv));
   return isInv ? 'INVOLUNTARY' : 'VOLUNTARY';
 };
 
 const resolveMovementType = (row, defaultReason) => {
-  const tipe = String(
+  const explicitTipe = cleanLabelUpper(
     getValue(row, 'tipeturnover') ||
     getValue(row, 'jeniskaryawankeluar') ||
-    getValue(row, 'jenispemisahankaryawan') ||
+    getValue(row, 'kategoripemisahankaryawan') ||
     ''
-  ).trim().toUpperCase();
-  if (tipe.includes('VOLUNTARY') && !tipe.includes('NON') && !tipe.includes('INVOLUNTARY')) return 'VOLUNTARY';
-  if (tipe.includes('INVOLUNTARY') || tipe.includes('NONVOLUNTARY') || tipe.includes('PHK')) return 'INVOLUNTARY';
-  if (tipe.includes('KONTRAK') || String(defaultReason).toUpperCase().includes('HABIS KONTRAK')) return 'CONTRACT_END';
+  );
+  if (explicitTipe) {
+    if (explicitTipe.includes('INVOLUNTARY') || explicitTipe.includes('NONVOLUNTARY') || explicitTipe.includes('NON-VOLUNTARY') || explicitTipe.includes('NON VOLUNTARY') || explicitTipe.includes('PHK')) {
+      return 'INVOLUNTARY';
+    }
+    if (explicitTipe.includes('VOLUNTARY')) return 'VOLUNTARY';
+    if (explicitTipe.includes('KONTRAK')) return 'CONTRACT_END';
+  }
+
+  const jenisPemisahan = cleanLabelUpper(getValue(row, 'jenispemisahankaryawan') || '');
+  if (jenisPemisahan) {
+    if (jenisPemisahan.includes('INVOLUNTARY') || jenisPemisahan.includes('NONVOLUNTARY') || jenisPemisahan.includes('PHK') || jenisPemisahan.includes('LAYOFF') || jenisPemisahan.includes('TERMINATION')) {
+      return 'INVOLUNTARY';
+    }
+    if (jenisPemisahan.includes('VOLUNTARY') || jenisPemisahan.includes('RESIGN') || jenisPemisahan.includes('PENGUNDURAN')) {
+      return 'VOLUNTARY';
+    }
+    if (jenisPemisahan.includes('KONTRAK') || jenisPemisahan.includes('CONTRACT') || jenisPemisahan.includes('PKWT')) {
+      return 'CONTRACT_END';
+    }
+  }
+
+  if (cleanLabelUpper(defaultReason).includes('HABIS KONTRAK')) return 'CONTRACT_END';
   return getMovementType(defaultReason);
+};
+
+// Pastikan kolom tipe ("Voluntary" / "Involuntary" di KATEGORI PEMISAHAN KARYAWAN) tidak pernah dijadikan nama kategori alasan PHK/Resign
+const resolveReasonCategory = (row, movementType = 'VOLUNTARY') => {
+  const candidates = [
+    getValue(row, 'kategoriphk'),
+    getValue(row, 'jenispemisahankaryawan'),
+    getValue(row, 'alasan'),
+    getValue(row, 'alasankeluar')
+  ];
+  for (const cand of candidates) {
+    const clean = cleanLabelUpper(cand);
+    if (clean && !isMovementTypeLabel(clean)) {
+      return clean;
+    }
+  }
+  return movementType === 'VOLUNTARY' ? 'RESIGNATION' : 'LAINNYA';
+};
+
+const normalizeDashboardMovement = (m) => {
+  const rawType = cleanLabelUpper(m.movementType);
+  const rawReason = cleanLabelUpper(m.reasonCategory);
+  let effectiveType = rawType || 'VOLUNTARY';
+
+  if (
+    effectiveType === 'VOLUNTARY' &&
+    ['INVOLUNTARY', 'NONVOLUNTARY', 'NON-VOLUNTARY', 'NON VOLUNTARY'].includes(rawReason)
+  ) {
+    effectiveType = 'INVOLUNTARY';
+  }
+
+  let effectiveReason = rawReason;
+  if (isMovementTypeLabel(effectiveReason)) {
+    effectiveReason = effectiveType === 'VOLUNTARY'
+      ? 'RESIGNATION'
+      : (effectiveType === 'CONTRACT_END' ? 'HABIS KONTRAK' : 'LAINNYA');
+  }
+
+  return { type: effectiveType, reason: effectiveReason };
 };
 
 // === MAIN BULK IMPORT LOGIC ===
@@ -116,9 +250,7 @@ const importBulkMovement = async (filePathOrWorkbook) => {
   if (targetSheets.length === 0) {
     targetSheets = workbook.SheetNames.filter(name => {
       const lower = name.toLowerCase();
-      return !lower.includes('demografi') && !lower.includes('kehadiran') && !lower.includes('sales') &&
-             !lower.includes('wlkp') && !lower.includes('kasus') && !lower.includes('fraud') &&
-             !lower.includes('sp') && !lower.includes('phase') && !lower.includes('critical') && !lower.includes('visual');
+      return !['demografi', 'karyawan', 'pegawai', 'kehadiran', 'absensi', 'sales', 'wlkp', 'kasus', 'fraud', 'sp', 'phase', 'critical', 'visual', 'panduan'].some(k => lower.includes(k));
     });
   }
 
@@ -130,14 +262,25 @@ const importBulkMovement = async (filePathOrWorkbook) => {
     const rawMatrix = sheetToMatrix(workbook.Sheets[sheetName]);
     if (rawMatrix.length === 0) continue;
 
-    let headerRowIndex = 0;
-    for (let i = 0; i < rawMatrix.length; i++) {
-      const rowString = (rawMatrix[i] || []).join('').toUpperCase().replace(/\s+/g, '');
-      if (rowString.includes('NAMAKARYAWAN') || rowString.includes('NAMA')) {
+    let headerRowIndex = -1;
+    const scanLimit = Math.min(15, rawMatrix.length);
+    for (let i = 0; i < scanLimit; i++) {
+      const rowString = (rawMatrix[i] || []).join('').replace(/\u00A0/g, '').toUpperCase().replace(/\s+/g, '');
+      if (rowString.includes('NAMAKARYAWAN')) {
         headerRowIndex = i;
         break;
       }
     }
+    if (headerRowIndex === -1) {
+      for (let i = 0; i < scanLimit; i++) {
+        const rowString = (rawMatrix[i] || []).join('').replace(/\u00A0/g, '').toUpperCase().replace(/\s+/g, '');
+        if (rowString.includes('NAMA') && (rowString.includes('RESIGN') || rowString.includes('KELUAR') || rowString.includes('PHK') || rowString.includes('DIVISI') || rowString.includes('SHOWROOM'))) {
+          headerRowIndex = i;
+          break;
+        }
+      }
+    }
+    if (headerRowIndex === -1) headerRowIndex = 0;
 
     const headers1 = rawMatrix[headerRowIndex] || [];
     const headers2 = rawMatrix[headerRowIndex + 1] || [];
@@ -172,20 +315,20 @@ const importBulkMovement = async (filePathOrWorkbook) => {
       rawExcelData = sheetToObjects(workbook.Sheets[sheetName], headerRowIndex);
       const mappedData = rawExcelData.map((row, idx) => {
         const excelRow = typeof row.__rowNum__ === 'number' ? row.__rowNum__ + 1 : headerRowIndex + 2 + idx;
-        const reason = String(
+        const rawReasonHint = cleanLabelUpper(
           getValue(row, 'kategoriphk') ||
           getValue(row, 'alasankeluar') ||
           getValue(row, 'alasan') ||
-          getValue(row, 'kategoripemisahankaryawan') ||
-          'LAINNYA'
-        ).trim().toUpperCase();
+          ''
+        );
         const moveDate = excelDateToJSDate(
           getValue(row, 'tanggalresign/habiskontrak') ||
           getValue(row, 'tglresign/habiskontrak') ||
           getValue(row, 'tanggalresign') ||
           getValue(row, 'tglresign')
         );
-        const movementType = resolveMovementType(row, reason);
+        const movementType = resolveMovementType(row, rawReasonHint);
+        const reason = resolveReasonCategory(row, movementType);
         const storeName = getValue(row, 'namatoko') || getValue(row, 'showroom/counter') || getValue(row, 'showroom') || getValue(row, 'toko');
         const region = getValue(row, 'arearegional') || getValue(row, 'area') || getValue(row, 'regional');
         return {
@@ -271,13 +414,20 @@ const importBulkMovement = async (filePathOrWorkbook) => {
 
       const mappedData = rawExcelData.map((row, idx) => {
         const excelRow = typeof row.__rowNum__ === 'number' ? row.__rowNum__ + 1 : headerRowIndex + 2 + idx;
-        const reason = String(getValue(row, 'kategoriphk') || getValue(row, 'alasankeluar') || getValue(row, 'alasan') || 'LAINNYA').trim().toUpperCase();
+        const rawReasonHint = cleanLabelUpper(
+          getValue(row, 'kategoriphk') ||
+          getValue(row, 'alasankeluar') ||
+          getValue(row, 'alasan') ||
+          ''
+        );
         const moveDate = excelDateToJSDate(
           getValue(row, 'tanggalresign/habiskontrak') ||
           getValue(row, 'tglresign/habiskontrak') ||
           getValue(row, 'tanggalresign') ||
           getValue(row, 'tglresign')
         );
+        const movementType = resolveMovementType(row, rawReasonHint);
+        const reason = resolveReasonCategory(row, movementType);
         return {
           _sheetName: sheetName,
           _excelRow: excelRow,
@@ -291,7 +441,7 @@ const importBulkMovement = async (filePathOrWorkbook) => {
           joinDate: excelDateToJSDate(getValue(row, 'tanggalmasukkerja') || getValue(row, 'tglmasukkerja') || getValue(row, 'tglmskkrj')),
           movementDate: moveDate,
           reason: reason,
-          movementType: resolveMovementType(row, reason)
+          movementType: movementType
         };
       });
       allFormattedData.push(...mappedData);
@@ -375,14 +525,14 @@ const getTurnoverDashboard = async (year, month) => {
   movements.forEach(m => {
     const d = new Date(m.movementDate);
     const moveMonth = monthNames[d.getUTCMonth()];
+    const { type } = normalizeDashboardMovement(m);
     if (!monthlyTrendMap[moveMonth]) monthlyTrendMap[moveMonth] = { voluntary: 0, nonVoluntary: 0 };
-    if (m.movementType === 'VOLUNTARY') monthlyTrendMap[moveMonth].voluntary++;
+    if (type === 'VOLUNTARY') monthlyTrendMap[moveMonth].voluntary++;
     else monthlyTrendMap[moveMonth].nonVoluntary++;
   });
 
   monthMovements.forEach(m => {
-    const type = m.movementType;
-    const reason = (m.reasonCategory || 'LAINNYA').toUpperCase();
+    const { type, reason } = normalizeDashboardMovement(m);
 
     const posName = m.employee?.position?.name || m.department?.name || m.store?.storeType || 'Retail Associate';
 
@@ -403,14 +553,15 @@ const getTurnoverDashboard = async (year, month) => {
     .sort((a, b) => new Date(b.movementDate) - new Date(a.movementDate))
     .slice(0, 5)
     .map(m => {
-      const joinDate = new Date(m.employee.joinDate);
+      const joinDate = m.employee?.joinDate ? new Date(m.employee.joinDate) : new Date(m.movementDate);
       const moveDate = new Date(m.movementDate);
       const diffYears = Math.max(0, (moveDate - joinDate) / (1000 * 60 * 60 * 24 * 365.25));
+      const { reason } = normalizeDashboardMovement(m);
       return {
-        name: m.employee.fullName,
-        position: m.employee.position?.name || m.department?.name || m.store?.storeType || 'Staff',
+        name: m.employee?.fullName || '-',
+        position: m.employee?.position?.name || m.department?.name || m.store?.storeType || 'Staff',
         unit: m.store?.storeName || m.department?.name || 'Head Office',
-        reason: m.reasonCategory,
+        reason,
         effectiveDate: m.movementDate,
         tenure: `${diffYears.toFixed(1)} Tahun`,
         clearanceStatus: m.clearanceStatus || 'Pending'
@@ -455,7 +606,7 @@ const getTurnoverDashboard = async (year, month) => {
         positionSpeed: formatRank(positionCountMap).slice(0, 5)
       },
       deepDive: {
-        voluntaryTopReasons: formatRank(voluntaryReasons).slice(0, 3),
+        voluntaryTopReasons: formatRank(voluntaryReasons),
         involuntaryClassification: formatRank(involuntaryReasons),
         recentLogs: recentLogs
       },

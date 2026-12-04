@@ -1028,6 +1028,40 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
   };
 };
 
+const TURNOVER_TYPE_LABELS = new Set([
+  'VOLUNTARY',
+  'INVOLUNTARY',
+  'NONVOLUNTARY',
+  'NON-VOLUNTARY',
+  'NON VOLUNTARY',
+  'SUKARELA',
+  'PERUSAHAAN',
+  '-'
+]);
+
+const normalizeTurnoverMovement = (m) => {
+  const rawType = String(m.movementType || '').replace(/\u00A0/g, ' ').trim().replace(/\s+/g, ' ').toUpperCase();
+  const rawReason = String(m.reasonCategory || '').replace(/\u00A0/g, ' ').trim().replace(/\s+/g, ' ').toUpperCase();
+  let effectiveType = rawType || 'VOLUNTARY';
+
+  // Perbaiki klasifikasi data lama bila reasonCategory sempat tersimpan "INVOLUNTARY" namun movementType "VOLUNTARY"
+  if (
+    effectiveType === 'VOLUNTARY' &&
+    ['INVOLUNTARY', 'NONVOLUNTARY', 'NON-VOLUNTARY', 'NON VOLUNTARY'].includes(rawReason)
+  ) {
+    effectiveType = 'INVOLUNTARY';
+  }
+
+  let effectiveReason = rawReason;
+  if (!effectiveReason || TURNOVER_TYPE_LABELS.has(effectiveReason)) {
+    effectiveReason = effectiveType === 'VOLUNTARY'
+      ? 'RESIGNATION'
+      : (effectiveType === 'CONTRACT_END' ? 'HABIS KONTRAK' : 'LAINNYA');
+  }
+
+  return { type: effectiveType, reason: effectiveReason };
+};
+
 const getTurnoverDashboard = async (year, month, scope = 'Corporate') => {
   const numYear = parseInt(year, 10) || new Date().getFullYear();
   const numMonth = parseInt(month, 10) || (new Date().getMonth() + 1);
@@ -1059,14 +1093,14 @@ const getTurnoverDashboard = async (year, month, scope = 'Corporate') => {
   movements.forEach(m => {
     const d = new Date(m.movementDate);
     const moveMonth = monthNames[d.getUTCMonth()];
+    const { type } = normalizeTurnoverMovement(m);
     if (!monthlyTrendMap[moveMonth]) monthlyTrendMap[moveMonth] = { voluntary: 0, nonVoluntary: 0 };
-    if (m.movementType === 'VOLUNTARY') monthlyTrendMap[moveMonth].voluntary++;
+    if (type === 'VOLUNTARY') monthlyTrendMap[moveMonth].voluntary++;
     else monthlyTrendMap[moveMonth].nonVoluntary++;
   });
 
   monthMovements.forEach(m => {
-    const type = m.movementType;
-    const reason = (m.reasonCategory || 'LAINNYA').toUpperCase();
+    const { type, reason } = normalizeTurnoverMovement(m);
     const posName = m.employee?.position?.name || m.department?.name || m.store?.storeType || 'Retail Associate';
 
     if (type === 'VOLUNTARY') voluntaryCount++;
@@ -1086,14 +1120,15 @@ const getTurnoverDashboard = async (year, month, scope = 'Corporate') => {
     .sort((a, b) => new Date(b.movementDate) - new Date(a.movementDate))
     .slice(0, 5)
     .map(m => {
-      const joinDate = new Date(m.employee.joinDate);
+      const joinDate = m.employee?.joinDate ? new Date(m.employee.joinDate) : new Date(m.movementDate);
       const moveDate = new Date(m.movementDate);
       const tenureYears = Math.max(0, (moveDate - joinDate) / (1000 * 60 * 60 * 24 * 365.25)).toFixed(1);
+      const { reason } = normalizeTurnoverMovement(m);
       return {
-        name: m.employee.fullName,
-        position: m.employee.position?.name || m.department?.name || m.store?.storeType || 'Staff',
+        name: m.employee?.fullName || '-',
+        position: m.employee?.position?.name || m.department?.name || m.store?.storeType || 'Staff',
         unit: m.store?.storeName || m.department?.name,
-        reason: m.reasonCategory,
+        reason,
         effectiveDate: m.movementDate,
         tenure: `${tenureYears} Tahun`,
         clearanceStatus: m.clearanceStatus || 'Pending'
@@ -1118,7 +1153,7 @@ const getTurnoverDashboard = async (year, month, scope = 'Corporate') => {
   // Voluntary vs Non-Voluntary untuk Corporate, HQ, dan Store
   const calcSplit = (arr) => {
     const total = arr.length;
-    const vol = arr.filter(m => m.movementType === 'VOLUNTARY').length;
+    const vol = arr.filter(m => normalizeTurnoverMovement(m).type === 'VOLUNTARY').length;
     const nonVol = total - vol;
     return {
       total,
@@ -1155,7 +1190,7 @@ const getTurnoverDashboard = async (year, month, scope = 'Corporate') => {
         }
       },
       deepDive: {
-        voluntaryTopReasons: formatRank(voluntaryReasons).slice(0, 3),
+        voluntaryTopReasons: formatRank(voluntaryReasons),
         involuntaryClassification: formatRank(involuntaryReasons),
         recentLogs: recentLogs
       },
