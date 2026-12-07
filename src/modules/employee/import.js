@@ -12,6 +12,10 @@ const {
   resolveDuplicateGroup,
   normalizeOverrideMap
 } = require('../../utils/employeeDedup');
+const {
+  computeCompletedAgeYears,
+  computeTenureYearsDecimal
+} = require('../../utils/snapshotMetrics');
 
 const INDO_MONTH_TO_EN = {
   januari: 'January', jan: 'Jan',
@@ -655,8 +659,8 @@ const syncSnapshotsAfterEmployeeImport = async (formattedData) => {
           storeId: resolved ? resolved.storeId : emp.storeId,
           employeeLevel: resolved ? resolved.employeeLevel : (emp.position?.employeeLevel || null),
           employmentType: resolved ? resolved.employmentType : emp.employmentType,
-          ageYears: rowBirthDate ? (period.year - new Date(rowBirthDate).getFullYear()) : null,
-          tenureYears: rowJoinDate ? Math.max(0, (new Date(period.periodEnd) - new Date(rowJoinDate)) / (1000 * 60 * 60 * 24 * 365.25)) : null,
+          ageYears: computeCompletedAgeYears(rowBirthDate, period.year, period.month),
+          tenureYears: computeTenureYearsDecimal(rowJoinDate, period.year, period.month),
           employmentStatus: status,
           bpjsKetenagakerjaan: resolved ? Boolean(resolved.bpjsKetenagakerjaan) : Boolean(emp.bpjsKetenagakerjaan),
           bpjsKesehatan: resolved ? Boolean(resolved.bpjsKesehatan) : Boolean(emp.bpjsKesehatan),

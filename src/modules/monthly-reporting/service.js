@@ -1,8 +1,12 @@
 const repository = require('./repository');
 const prisma = require('../../config/database');
 const { readWorkbookSafe, sheetToMatrix } = require('../../utils/excelReader');
+const {
+  computeCompletedAgeYears,
+  computeTenureYearsDecimal
+} = require('../../utils/snapshotMetrics');
 
-// Hitung usia/masa kerja ke format Desimal
+// Hitung usia/masa kerja ke format Desimal (fallback jika tidak ada konteks periode)
 const calculateYears = (startDate) => {
   if (!startDate) return null;
   const diffInMs = new Date() - new Date(startDate);
@@ -111,11 +115,15 @@ const getSales = async (periodId) => {
 };
 
 const generateSnapshot = async (periodId) => {
-  const employees = await repository.getActiveEmployeesForSnapshot();
-  
+  const [period, employees] = await Promise.all([
+    prisma.reportingPeriod.findUnique({ where: { id: periodId } }),
+    repository.getActiveEmployeesForSnapshot()
+  ]);
+  const cutoffDate = period?.periodEnd ? new Date(period.periodEnd) : new Date();
+
   const snapshotData = employees.map(emp => {
     let status = 'ACTIVE';
-    if (emp.endDate && new Date(emp.endDate) < new Date()) status = 'INACTIVE';
+    if (emp.endDate && new Date(emp.endDate) < cutoffDate) status = 'INACTIVE';
 
     return {
       periodId: periodId,
@@ -126,12 +134,16 @@ const generateSnapshot = async (periodId) => {
       storeId: emp.storeId,
       employeeLevel: emp.position?.employeeLevel || null,
       employmentType: emp.employmentType,
-      ageYears: calculateYears(emp.birthDate),
-      tenureYears: calculateYears(emp.joinDate),
+      ageYears: period
+        ? computeCompletedAgeYears(emp.birthDate, period.year, period.month)
+        : calculateYears(emp.birthDate),
+      tenureYears: period
+        ? computeTenureYearsDecimal(emp.joinDate, period.year, period.month)
+        : calculateYears(emp.joinDate),
       employmentStatus: status,
       bpjsKetenagakerjaan: parseBpjs(emp.bpjsKetenagakerjaan),
       bpjsKesehatan: parseBpjs(emp.bpjsKesehatan),
-      
+
       // PERUBAHAN: Integrasi Gaji dari Master Karyawan
       budgetLabourCost: emp.baseSalary || 0, // Mengambil nilai dari tabel Employee
       actualLabourCost: null                 // Dikosongkan untuk diisi via Upload Actual
@@ -228,10 +240,13 @@ const getDashboardSummary = async (periodId) => {
   const period = await prisma.reportingPeriod.findUnique({ where: { id: periodId } });
   if (!period) throw new Error("Periode tidak ditemukan");
 
-  // 2. Ambil Snapshots (Pastikan include relasi divisinya!)
+  // 2. Ambil Snapshots (Pastikan include relasi organisasi pada snapshot!)
   const snapshots = await prisma.employeeMonthlySnapshot.findMany({
     where: { periodId },
     include: {
+      division: true,
+      department: true,
+      position: true,
       employee: {
         include: {
           division: true,
@@ -273,32 +288,36 @@ const getDashboardSummary = async (periodId) => {
     if (!emp) return;
 
     // --- KALKULASI FINANSIAL & ABSENSI ---
-    const budget = parseFloat(snap.budgetLabourCost || emp.baseSalary || 0); // Fallback ke baseSalary
-    
+    const budget = snap.budgetLabourCost !== null && snap.budgetLabourCost !== undefined
+      ? parseFloat(snap.budgetLabourCost)
+      : 0;
+
     // Hitung Actual Cost (Opsi 1: Otomatis potong absen jika actualLabourCost kosong/nol)
-    let actual = parseFloat(snap.actualLabourCost || 0);
-    if (actual === 0 && attendance) {
-       // Asumsi kita punya data absen per karyawan di masa depan. 
-       // Untuk saat ini, kita fallback actual = budget jika tidak ada data absen spesifik.
-       actual = budget; 
+    let actual = snap.actualLabourCost !== null && snap.actualLabourCost !== undefined
+      ? parseFloat(snap.actualLabourCost)
+      : 0;
+    if (actual === 0) {
+      actual = budget;
     }
 
     totalBudget += budget;
     totalActual += actual;
 
-    // A. Histori Umur
-    if (emp.birthDate) {
-      const birthYear = new Date(emp.birthDate).getFullYear();
-      const ageAtPeriod = period.year - birthYear;
+    // A. Histori Umur (usia ulang tahun penuh per akhir bulan periode)
+    const completedAge = emp.birthDate
+      ? computeCompletedAgeYears(emp.birthDate, period.year, period.month)
+      : null;
+    const ageAtPeriod = completedAge ?? (snap.ageYears !== null && snap.ageYears !== undefined ? Math.floor(Number(snap.ageYears)) : null);
+    if (ageAtPeriod !== null && ageAtPeriod > 0) {
       totalAge += ageAtPeriod;
       validAgeCount++;
     }
 
-    // Variabel Penamaan Kategori
-    const divName = emp.division?.name || 'Uncategorized';
-    const deptName = emp.department?.name || 'Uncategorized';
+    // Variabel Penamaan Kategori (baca langsung dari Snapshot periode tersebut)
+    const divName = snap.division?.name || 'Uncategorized';
+    const deptName = snap.department?.name || 'Uncategorized';
     const gender = emp.gender || 'Unknown';
-    const status = emp.employmentType || 'Unknown';
+    const status = snap.employmentType || 'Unknown';
 
     // B. Grouping Demografi (Hitungan Kepala)
     distribution.byDivision[divName] = (distribution.byDivision[divName] || 0) + 1;

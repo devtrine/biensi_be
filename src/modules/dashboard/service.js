@@ -1,5 +1,9 @@
 const repository = require('./repository');
 const prisma = require('../../config/database');
+const {
+  computeCompletedAgeYears,
+  computeTenureYearsDecimal
+} = require('../../utils/snapshotMetrics');
 
 // Helper deteksi Gender agar kebal terhadap variasi penulisan ("Laki-laki", "Laki - Laki", "Pria", "L", "M")
 const isMaleGender = (rawGender) => {
@@ -96,18 +100,40 @@ const EXACT_LEVEL_MAP = {
   'SA': 'Sales Advisor'
 };
 
+const STORE_ONLY_LEVELS = new Set([
+  'Store Leader',
+  'Asst Store Leader',
+  'Kasir',
+  'Vm Store',
+  'Sales Advisor'
+]);
+
 const classifyEmployeeLevel = (emp, item = null) => {
-  if (!emp) return 'Staff';
+  if (!emp && !item) return 'Staff';
+  const isSnapshot = Boolean(item && (item.periodId !== undefined || item.employee !== undefined));
   const isStore = Boolean(
-    item && item.storeId !== undefined
-      ? item.storeId !== null
-      : (emp.storeId || emp.store)
+    isSnapshot
+      ? (item.storeId !== null && item.storeId !== undefined)
+      : (item && item.storeId !== undefined ? item.storeId !== null : (emp?.storeId || emp?.store))
   );
-  const levelStr = String(item?.employeeLevel || emp.position?.employeeLevel || '').trim().toUpperCase();
-  const nameStr = String(item?.position?.name || emp.position?.name || '').trim().toUpperCase();
-  const titleStr = String(emp.jobTitle || '').trim().toUpperCase();
-  const deptStr = String(item?.department?.name || emp.department?.name || '').trim().toUpperCase();
-  const comb = `${levelStr} ${nameStr} ${titleStr}`;
+
+  // Isolasi ketat: bila membaca Snapshot bulanan, hanya baca atribut organisasi/jabatan dari Snapshot periode tersebut
+  const explicitLevelStr = String(
+    isSnapshot ? (item.employeeLevel || '') : (item?.employeeLevel || emp?.position?.employeeLevel || '')
+  ).trim().toUpperCase();
+  const posFallbackLevelStr = String(
+    isSnapshot ? (item.position?.employeeLevel || '') : (emp?.position?.employeeLevel || '')
+  ).trim().toUpperCase();
+  const levelStr = explicitLevelStr || posFallbackLevelStr;
+
+  const nameStr = String(
+    isSnapshot ? (item.position?.name || '') : (item?.position?.name || emp?.position?.name || '')
+  ).trim().toUpperCase();
+  const titleStr = isSnapshot ? '' : String(emp?.jobTitle || '').trim().toUpperCase();
+  const deptStr = String(
+    isSnapshot ? (item.department?.name || '') : (item?.department?.name || emp?.department?.name || '')
+  ).trim().toUpperCase();
+  const comb = `${levelStr} ${nameStr} ${titleStr}`.trim();
 
   // Level khusus toko (Store / Retail Network) - Hanya berlaku untuk karyawan yang bertugas di Store
   if (isStore) {
@@ -154,32 +180,51 @@ const classifyEmployeeLevel = (emp, item = null) => {
     }
   }
 
-  // Jika Nama Jabatan sendiri adalah kode level eksplisit non-Staff (misal JABATAN = "Direktur/CEO" atau "GM/VP")
-  if (nameStr && EXACT_LEVEL_MAP[nameStr] && EXACT_LEVEL_MAP[nameStr] !== 'Staff') {
-    return EXACT_LEVEL_MAP[nameStr];
+  // Patuhi 100% kolom Level Jabatan eksplisit (termasuk 'STAFF') agar nama posisi bebas di HO
+  // (misal "LEADER OF HOSPITALITY & UTILITY" atau "STAFF TAX & ACCOUNTING HEAD OFFICE" ber-level STAFF,
+  // atau "SALES OFFLINE AREA MANAGER" ber-level ASHEAD) tidak bergeser dari grading resmi HRBP.
+  if (explicitLevelStr && EXACT_LEVEL_MAP[explicitLevelStr]) {
+    const mappedExplicit = EXACT_LEVEL_MAP[explicitLevelStr];
+    if (isStore || !STORE_ONLY_LEVELS.has(mappedExplicit)) {
+      return mappedExplicit;
+    }
   }
 
-  // Prioritaskan Level Jabatan eksplisit non-Staff agar kata di nama jabatan (misal "MANAGER OF BRAND MOUTLEY" dg level HEAD) tidak salah klasifikasi.
-  // Jika Level Jabatan masih default 'STAFF', tetap lanjutkan pemeriksaan kata kunci nama jabatan di bawah.
-  if (levelStr && EXACT_LEVEL_MAP[levelStr] && EXACT_LEVEL_MAP[levelStr] !== 'Staff') {
-    return EXACT_LEVEL_MAP[levelStr];
+  // Fallback jika kolom Level Jabatan di Excel kosong: cek apakah nama jabatan atau level master posisi cocok di peta
+  if (nameStr && EXACT_LEVEL_MAP[nameStr]) {
+    const mappedByName = EXACT_LEVEL_MAP[nameStr];
+    if (mappedByName !== 'Staff' && (isStore || !STORE_ONLY_LEVELS.has(mappedByName))) {
+      return mappedByName;
+    }
   }
 
-  const isCreativeOrArtDirector = comb.includes('CREATIVE DIRECTOR') || comb.includes('ART DIRECTOR') || comb.includes('DIRECTOR OF PHOTOGRAPHY');
+  if (posFallbackLevelStr && EXACT_LEVEL_MAP[posFallbackLevelStr] && EXACT_LEVEL_MAP[posFallbackLevelStr] !== 'Staff') {
+    const mappedFallback = EXACT_LEVEL_MAP[posFallbackLevelStr];
+    if (isStore || !STORE_ONLY_LEVELS.has(mappedFallback)) {
+      return mappedFallback;
+    }
+  }
+
+  // Bersihkan frasa "HEAD OFFICE" sebelum pencocokan kata kunci agar jabatan staf di Head Office tidak dianggap level Head
+  const cleanComb = comb.replace(/\bHEAD\s+OFFICE\b/g, 'HO');
+  const isCreativeOrArtDirector =
+    cleanComb.includes('CREATIVE DIRECTOR') ||
+    cleanComb.includes('ART DIRECTOR') ||
+    cleanComb.includes('DIRECTOR OF PHOTOGRAPHY');
 
   // Deteksi General Manager atau Vice President (GM/VP)
   const isVP = (
-    comb.includes('VICE PRESIDENT') ||
-    comb.includes('VICE-PRESIDENT') ||
-    comb.includes('VICE PRES') ||
-    /\b(VP|SVP|EVP|AVP)\b/.test(comb)
+    cleanComb.includes('VICE PRESIDENT') ||
+    cleanComb.includes('VICE-PRESIDENT') ||
+    cleanComb.includes('VICE PRES') ||
+    /\b(VP|SVP|EVP|AVP)\b/.test(cleanComb)
   );
 
   const isGM = (
-    comb.includes('GENERAL MANAGER') ||
-    comb.includes('GEN MGR') ||
-    comb.includes('GEN. MGR') ||
-    /\bGM\b/.test(comb) ||
+    cleanComb.includes('GENERAL MANAGER') ||
+    cleanComb.includes('GEN MGR') ||
+    cleanComb.includes('GEN. MGR') ||
+    /\bGM\b/.test(cleanComb) ||
     deptStr.startsWith('GM ')
   );
 
@@ -191,54 +236,54 @@ const classifyEmployeeLevel = (emp, item = null) => {
   // Deteksi Direktur / CEO / CMO / BOD / Dewan Komisaris
   if (
     !isCreativeOrArtDirector && (
-      comb.includes('DIREKTUR') ||
-      comb.includes('DIRECTUR') ||
-      comb.includes('PRESIDENT DIRECTOR') ||
-      comb.includes('MANAGING DIRECTOR') ||
-      comb.includes('EXECUTIVE DIRECTOR') ||
-      /\bDIRECTOR\b/.test(comb) ||
-      /\bBOD\b/.test(comb) ||
-      /\bCEO\b/.test(comb) ||
-      /\bCMO\b/.test(comb) ||
-      comb.includes('CHIEF EXECUTIVE') ||
-      /\bPRESIDENT\b/.test(comb) ||
-      comb.includes('KOMISARIS') ||
-      comb.includes('COMMISSIONER') ||
-      comb.includes('COMMISIONER')
+      cleanComb.includes('DIREKTUR') ||
+      cleanComb.includes('DIRECTUR') ||
+      cleanComb.includes('PRESIDENT DIRECTOR') ||
+      cleanComb.includes('MANAGING DIRECTOR') ||
+      cleanComb.includes('EXECUTIVE DIRECTOR') ||
+      /\bDIRECTOR\b/.test(cleanComb) ||
+      /\bBOD\b/.test(cleanComb) ||
+      /\bCEO\b/.test(cleanComb) ||
+      /\bCMO\b/.test(cleanComb) ||
+      cleanComb.includes('CHIEF EXECUTIVE') ||
+      /\bPRESIDENT\b/.test(cleanComb) ||
+      cleanComb.includes('KOMISARIS') ||
+      cleanComb.includes('COMMISSIONER') ||
+      cleanComb.includes('COMMISIONER')
     )
   ) {
     return 'Direktur/CEO';
   }
 
   if (
-    comb.includes('ASST MAN') ||
-    comb.includes('ASST. MAN') ||
-    comb.includes('ASSISTANT MAN') ||
-    comb.includes('ASSOCIATE MAN') ||
-    comb.includes('DEPUTY MAN') ||
-    /\b(ASMAN|ASMEN)\b/.test(comb)
+    cleanComb.includes('ASST MAN') ||
+    cleanComb.includes('ASST. MAN') ||
+    cleanComb.includes('ASSISTANT MAN') ||
+    cleanComb.includes('ASSOCIATE MAN') ||
+    cleanComb.includes('DEPUTY MAN') ||
+    /\b(ASMAN|ASMEN)\b/.test(cleanComb)
   ) {
     return 'Asst Man';
   }
 
-  if (comb.includes('ASST HEAD') || comb.includes('ASSISTANT HEAD') || comb.includes('DEPUTY HEAD') || levelStr === 'ASHEAD') {
+  if (cleanComb.includes('ASST HEAD') || cleanComb.includes('ASSISTANT HEAD') || cleanComb.includes('DEPUTY HEAD') || levelStr === 'ASHEAD') {
     return 'Asst Head';
   }
 
-  if (comb.includes('HEAD') || levelStr === 'HEAD' || comb.includes('KEPALA DEPT') || comb.includes('KEPALA DIVISI') || isCreativeOrArtDirector) {
+  if (cleanComb.includes('HEAD') || levelStr === 'HEAD' || cleanComb.includes('KEPALA DEPT') || cleanComb.includes('KEPALA DIVISI') || isCreativeOrArtDirector) {
     return 'Head';
   }
 
-  if (comb.includes('MAN') && (comb.includes('MANAGER') || levelStr === 'MGR' || levelStr === 'MANAGER')) {
+  if (cleanComb.includes('MAN') && (cleanComb.includes('MANAGER') || levelStr === 'MGR' || levelStr === 'MANAGER')) {
     return 'Manager';
   }
 
   if (
-    comb.includes('LEADER') ||
+    cleanComb.includes('LEADER') ||
     levelStr === 'LEADER' ||
-    comb.includes('SUPERVISOR') ||
-    comb.includes('SPV') ||
-    comb.includes('KOORDINATOR')
+    cleanComb.includes('SUPERVISOR') ||
+    cleanComb.includes('SPV') ||
+    cleanComb.includes('KOORDINATOR')
   ) {
     return 'Leader';
   }
@@ -247,14 +292,14 @@ const classifyEmployeeLevel = (emp, item = null) => {
     levelStr === 'OPR' ||
     levelStr === 'OPERATOR' ||
     levelStr === 'PERBANTUAN' ||
-    comb.includes('OPERATOR') ||
-    comb.includes('DRIVER') ||
-    (comb.includes('WAREHOUSE') && !comb.includes('STAFF') && !comb.includes('ADMIN')) ||
-    comb.includes('BORONGAN') ||
-    comb.includes('PERBANTUAN') ||
-    comb.includes('HELPER') ||
-    comb.includes('HOST LIVE') ||
-    comb.includes('KURIR')
+    cleanComb.includes('OPERATOR') ||
+    cleanComb.includes('DRIVER') ||
+    (cleanComb.includes('WAREHOUSE') && !cleanComb.includes('STAFF') && !cleanComb.includes('ADMIN')) ||
+    cleanComb.includes('BORONGAN') ||
+    cleanComb.includes('PERBANTUAN') ||
+    cleanComb.includes('HELPER') ||
+    cleanComb.includes('HOST LIVE') ||
+    cleanComb.includes('KURIR')
   ) {
     return 'Operator';
   }
@@ -278,10 +323,13 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
   prevDecList.forEach(item => {
     const emp = item.employee || item;
     if (!emp) return;
-    const cost = parseFloat(item.budgetLabourCost || item.actualLabourCost || emp.baseSalary || 0);
-    const divName = item.division?.name || emp.division?.name || 'Uncategorized';
-    const deptName = item.department?.name || emp.department?.name || 'Uncategorized';
-    const empType = item.employmentType || emp.employmentType || 'Unknown';
+    const isSnap = Boolean(item && (item.periodId !== undefined || item.employee !== undefined));
+    const cost = isSnap
+      ? parseFloat(item.budgetLabourCost ?? item.actualLabourCost ?? 0)
+      : parseFloat(emp.baseSalary || 0);
+    const divName = (isSnap ? item.division?.name : emp.division?.name) || 'Uncategorized';
+    const deptName = (isSnap ? item.department?.name : emp.department?.name) || 'Uncategorized';
+    const empType = (isSnap ? item.employmentType : emp.employmentType) || 'Unknown';
 
     prevDecBudgetTotal += cost;
     prevBudgetByDivision[divName] = (prevBudgetByDivision[divName] || 0) + cost;
@@ -355,8 +403,14 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
     const emp = item.employee || item;
     if (!emp) return;
 
-    const bud = parseFloat(item.budgetLabourCost || emp.baseSalary || 0);
-    const act = parseFloat(item.actualLabourCost || bud || 0);
+    const isSnap = Boolean(item && (item.periodId !== undefined || item.employee !== undefined));
+    const bud = isSnap
+      ? (item.budgetLabourCost !== null && item.budgetLabourCost !== undefined ? parseFloat(item.budgetLabourCost) : 0)
+      : parseFloat(emp.baseSalary || 0);
+    const actRaw = isSnap && item.actualLabourCost !== null && item.actualLabourCost !== undefined
+      ? parseFloat(item.actualLabourCost)
+      : 0;
+    const act = actRaw !== 0 ? actRaw : bud;
     fallbackBudgetCost += bud;
     actualCost += act;
 
@@ -364,27 +418,55 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
     if (isMaleGender(emp.gender)) byGender.LAKI_LAKI++;
     else byGender.PEREMPUAN++;
 
-    // Poin 3: Usia (7 Kategori)
+    // Poin 3: Usia (7 Kategori) - Utamakan nilai Snapshot, dengan koreksi otomatis bila snapshot lama masih memakai selisih tahun saja
     let ageVal = null;
-    if (emp.birthDate) {
-      ageVal = periodYear - new Date(emp.birthDate).getFullYear();
-      if (ageVal > 0) {
-        totalAge += ageVal;
-        validAgeCount++;
-        if (ageVal < 21) byAgeBracket.under21++;
-        else if (ageVal <= 25) byAgeBracket.age21To25++;
-        else if (ageVal <= 30) byAgeBracket.age26To30++;
-        else if (ageVal <= 40) byAgeBracket.age31To40++;
-        else if (ageVal < 50) byAgeBracket.age40To50++;
-        else if (ageVal <= 60) byAgeBracket.age50To60++;
-        else byAgeBracket.over60++;
+    const completedAgeFromBirth = emp.birthDate
+      ? computeCompletedAgeYears(emp.birthDate, periodYear, periodMonth)
+      : null;
+    if (isSnap && item.ageYears !== null && item.ageYears !== undefined) {
+      const snapAgeNum = Number(item.ageYears);
+      const legacyYearOnlyAge = emp.birthDate
+        ? (periodYear - new Date(emp.birthDate).getUTCFullYear())
+        : null;
+      if (
+        !isNaN(snapAgeNum) &&
+        completedAgeFromBirth !== null &&
+        legacyYearOnlyAge !== null &&
+        snapAgeNum === legacyYearOnlyAge &&
+        completedAgeFromBirth !== legacyYearOnlyAge
+      ) {
+        ageVal = completedAgeFromBirth;
+      } else if (!isNaN(snapAgeNum)) {
+        ageVal = Math.floor(snapAgeNum);
       }
+    } else {
+      ageVal = completedAgeFromBirth;
     }
 
-    // Poin 4: Masa Kerja (6 Kategori)
+    if (ageVal !== null && ageVal > 0) {
+      totalAge += ageVal;
+      validAgeCount++;
+      if (ageVal < 21) byAgeBracket.under21++;
+      else if (ageVal <= 25) byAgeBracket.age21To25++;
+      else if (ageVal <= 30) byAgeBracket.age26To30++;
+      else if (ageVal <= 40) byAgeBracket.age31To40++;
+      else if (ageVal < 50) byAgeBracket.age40To50++;
+      else if (ageVal <= 60) byAgeBracket.age50To60++;
+      else byAgeBracket.over60++;
+    }
+
+    // Poin 4: Masa Kerja (6 Kategori) - Baca dari Snapshot periode terkait agar pembaruan kontrak/joinDate periode baru tidak merusak histori
     let tenureVal = null;
-    if (emp.joinDate) {
-      tenureVal = Math.max(0, (refDate - new Date(emp.joinDate)) / (1000 * 60 * 60 * 24 * 365.25));
+    if (isSnap && item.tenureYears !== null && item.tenureYears !== undefined) {
+      const snapTenNum = Number(item.tenureYears);
+      if (!isNaN(snapTenNum)) {
+        tenureVal = Math.max(0, snapTenNum);
+      }
+    } else if (emp.joinDate) {
+      tenureVal = computeTenureYearsDecimal(emp.joinDate, periodYear, periodMonth);
+    }
+
+    if (tenureVal !== null) {
       totalTenure += tenureVal;
       validTenureCount++;
       if (tenureVal < 1) byTenureBracket.under1Year++;
@@ -420,7 +502,7 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
     }
 
     // Klasifikasi Tipe Kontrak
-    const empTypeStr = String(item.employmentType || emp.employmentType || '').toUpperCase();
+    const empTypeStr = String((isSnap ? item.employmentType : emp.employmentType) || '').toUpperCase();
     if (empTypeStr.includes('TETAP') || empTypeStr.includes('PKWTT')) byEmploymentStandard.pkwtt++;
     else if (empTypeStr.includes('KONTRAK') || empTypeStr.includes('PKWT')) byEmploymentStandard.pkwt++;
     else if (empTypeStr.includes('FREELANCE') || empTypeStr.includes('PART')) byEmploymentStandard.partTime++;
@@ -435,8 +517,8 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
       }
       return Boolean(val);
     };
-    const hasKes = checkBpjs(item.bpjsKesehatan ?? emp.bpjsKesehatan);
-    const hasKet = checkBpjs(item.bpjsKetenagakerjaan ?? emp.bpjsKetenagakerjaan);
+    const hasKes = checkBpjs(isSnap ? (item.bpjsKesehatan ?? false) : emp.bpjsKesehatan);
+    const hasKet = checkBpjs(isSnap ? (item.bpjsKetenagakerjaan ?? false) : emp.bpjsKetenagakerjaan);
     if (hasKet) bpjsRegisteredTK++;
     if (hasKes) bpjsRegisteredKes++;
     if (hasKes && hasKet) bpjsRegisteredBoth++;
@@ -586,9 +668,6 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
   };
 
   // Proses Demografi & Grouping Biaya
-  let totalAge = 0;
-  let validAgeCount = 0;
-
   const distribution = {
     byDivision: {},
     byDepartment: {},
@@ -615,26 +694,22 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
     const emp = snap.employee;
     if (!emp) return;
 
-    const budget = parseFloat(snap.budgetLabourCost || emp.baseSalary || 0);
-    let actual = parseFloat(snap.actualLabourCost || 0);
-    if (actual === 0) actual = budget;
+    const isSnap = Boolean(snap && snap.periodId !== undefined);
+    const budget = isSnap
+      ? (snap.budgetLabourCost !== null && snap.budgetLabourCost !== undefined ? parseFloat(snap.budgetLabourCost) : 0)
+      : parseFloat(emp.baseSalary || 0);
+    const actualRaw = isSnap && snap.actualLabourCost !== null && snap.actualLabourCost !== undefined
+      ? parseFloat(snap.actualLabourCost)
+      : 0;
+    const actual = actualRaw !== 0 ? actualRaw : budget;
 
     totalBudget += budget;
     totalActual += actual;
 
-    if (emp.birthDate) {
-      const birthYear = new Date(emp.birthDate).getFullYear();
-      const ageAtPeriod = period.year - birthYear;
-      if (ageAtPeriod > 0) {
-        totalAge += ageAtPeriod;
-        validAgeCount++;
-      }
-    }
-
-    const divName = snap.division?.name || emp.division?.name || 'Uncategorized';
-    const deptName = snap.department?.name || emp.department?.name || 'Uncategorized';
+    const divName = (isSnap ? snap.division?.name : emp.division?.name) || 'Uncategorized';
+    const deptName = (isSnap ? snap.department?.name : emp.department?.name) || 'Uncategorized';
     const genderKey = isMaleGender(emp.gender) ? 'LAKI-LAKI' : 'PEREMPUAN';
-    const status = snap.employmentType || emp.employmentType || 'Unknown';
+    const status = (isSnap ? snap.employmentType : emp.employmentType) || 'Unknown';
 
     distribution.byDivision[divName] = (distribution.byDivision[divName] || 0) + 1;
     distribution.byDepartment[deptName] = (distribution.byDepartment[deptName] || 0) + 1;
@@ -695,14 +770,12 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
     });
   }
 
-  const avgAge = validAgeCount ? (totalAge / validAgeCount).toFixed(1) : 0;
-
   // Rasio Supply Chain / Total Employee (Target: 0.05 atau 1 : 20)
   const productionEmployees = snapshots.filter(s => {
-    const divName = String(s.division?.name || s.employee?.division?.name || '').toUpperCase().trim();
-    const deptName = String(s.department?.name || s.employee?.department?.name || '').toUpperCase().trim();
-    const unitName = String(s.unit?.name || s.employee?.unit?.name || '').toUpperCase().trim();
-    return divName.includes('SUPPLY CHAIN') || deptName.includes('SUPPLY CHAIN') || unitName.includes('SUPPLY CHAIN');
+    const isSnap = Boolean(s && s.periodId !== undefined);
+    const divName = String((isSnap ? s.division?.name : s.employee?.division?.name) || '').toUpperCase().trim();
+    const deptName = String((isSnap ? s.department?.name : s.employee?.department?.name) || '').toUpperCase().trim();
+    return divName.includes('SUPPLY CHAIN') || deptName.includes('SUPPLY CHAIN');
   });
 
   const prodHeadcount = productionEmployees.length;
@@ -755,7 +828,7 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
       totalHeadcount: snapshots.length,
       hqHeadcount: hqSnapshots.length,
       storeHeadcount: storeSnapshots.length,
-      avgAgeAtPeriod: parseFloat(avgAge),
+      avgAgeAtPeriod: activeScopeStats.avgAge,
       avgTenureYears: activeScopeStats.avgTenure,
       leaderToStaffRatio: activeScopeStats.leaderToStaffRatio,
       distribution
@@ -807,17 +880,22 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
   let allEmployees = [];
   if (validSnapshots.length > 0) {
     allEmployees = validSnapshots.map(s => {
-      const budget = parseFloat(s.budgetLabourCost || s.employee?.baseSalary || 0);
-      let actual = parseFloat(s.actualLabourCost || 0);
-      if (actual === 0) actual = budget;
+      const budget = s.budgetLabourCost !== null && s.budgetLabourCost !== undefined
+        ? parseFloat(s.budgetLabourCost)
+        : 0;
+      const actualRaw = s.actualLabourCost !== null && s.actualLabourCost !== undefined
+        ? parseFloat(s.actualLabourCost)
+        : 0;
+      const actual = actualRaw !== 0 ? actualRaw : budget;
 
       return {
         ...(s.employee || {}),
         storeId: s.storeId ?? null,
-        store: s.store || s.employee?.store || null,
-        position: s.position || s.employee?.position || null,
-        division: s.division || s.employee?.division || null,
-        department: s.department || s.employee?.department || null,
+        store: s.store || null,
+        position: s.position || null,
+        employeeLevel: s.employeeLevel ?? null,
+        division: s.division || null,
+        department: s.department || null,
         baseSalary: actual,
         ageYears: s.ageYears,
         tenureYears: s.tenureYears
@@ -888,7 +966,7 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
     const region = inferRegion(storeName, emp.store?.region);
     const age = (emp.ageYears !== undefined && emp.ageYears !== null) ? Number(emp.ageYears) : calculateYears(emp.birthDate);
     const tenure = (emp.tenureYears !== undefined && emp.tenureYears !== null) ? Number(emp.tenureYears) : calculateYears(emp.joinDate);
-    const posName = (emp.position?.name || emp.position?.employeeLevel || 'UNKNOWN').toUpperCase();
+    const posName = (emp.position?.name || emp.employeeLevel || emp.position?.employeeLevel || 'UNKNOWN').toUpperCase();
     const storeId = emp.storeId;
     const realSalary = parseFloat(emp.baseSalary || 0);
 

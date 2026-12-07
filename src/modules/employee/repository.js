@@ -144,6 +144,12 @@ const runInChunks = async (items, chunkSize, worker) => {
   }
 };
 
+const isPlaceholderFullName = (name) => {
+  if (!name) return true;
+  const upper = String(name).trim().toUpperCase();
+  return !upper || upper === 'TIDAK ADA NAMA' || upper.startsWith('KARYAWAN ');
+};
+
 const processBulkImport = async (rawData) => {
   const results = { sukses: 0, gagal: 0, errorList: [] };
   if (!Array.isArray(rawData) || rawData.length === 0) return results;
@@ -187,7 +193,7 @@ const processBulkImport = async (rawData) => {
 
   if (validRows.length === 0) return results;
 
-  // 2. Pre-fetch seluruh master data & karyawan eksisting sekaligus (6 query paralel, bebas N+1)
+  // 2. Pre-fetch seluruh master data & karyawan eksisting sekaligus (bebas N+1)
   const [divisions, departments, units, positions, stores, existingEmployees] = await Promise.all([
     prisma.division.findMany(),
     prisma.department.findMany(),
@@ -198,6 +204,29 @@ const processBulkImport = async (rawData) => {
       where: { employeeNo: { in: Array.from(candidateNoSet) } }
     })
   ]);
+
+  // Ambil periode snapshot terbaru per karyawan eksisting agar upload data historis (backfill)
+  // tidak memundurkan profil terkini di tabel Master Employee
+  const latestPeriodByEmpId = new Map();
+  if (existingEmployees.length > 0 && prisma.employeeMonthlySnapshot?.findMany) {
+    try {
+      const existingSnaps = await prisma.employeeMonthlySnapshot.findMany({
+        where: { employeeId: { in: existingEmployees.map((e) => e.id) } },
+        select: {
+          employeeId: true,
+          period: { select: { year: true, month: true } }
+        }
+      });
+      for (const snap of existingSnaps) {
+        if (!snap.period?.year || !snap.period?.month) continue;
+        const score = snap.period.year * 100 + snap.period.month;
+        const prev = latestPeriodByEmpId.get(snap.employeeId) || 0;
+        if (score > prev) latestPeriodByEmpId.set(snap.employeeId, score);
+      }
+    } catch (_) {
+      // Abaikan bila tabel snapshot belum di-mock pada pengujian terisolasi
+    }
+  }
 
   const masterKey = (val) => String(val || '').trim().toUpperCase();
   const divMap = new Map(divisions.map((d) => [masterKey(d.name), d]));
@@ -222,7 +251,8 @@ const processBulkImport = async (rawData) => {
       const deptName = normalizeText(row.departmentName);
       const unitName = normalizeText(row.unitName);
       const posName = normalizeText(row.positionName);
-      const levelName = normalizeText(row.levelName) || 'STAFF';
+      const explicitLevelName = normalizeText(row.levelName);
+      const defaultPosLevel = explicitLevelName || 'STAFF';
       const storeName = normalizeText(row.storeName);
       const storeRegion = normalizeText(row.storeRegion);
       const storeType = normalizeText(row.storeType);
@@ -232,8 +262,9 @@ const processBulkImport = async (rawData) => {
       const safeUnitName = unitName ? unitName.substring(0, 95) : null;
       const safePosName = posName ? posName.substring(0, 95) : null;
 
-      fullName = row.fullName && String(row.fullName).trim() !== ''
-        ? String(row.fullName).trim().toUpperCase().substring(0, 190)
+      const rawTrimmedName = row.fullName ? String(row.fullName).trim().toUpperCase().substring(0, 190) : '';
+      fullName = !isPlaceholderFullName(rawTrimmedName)
+        ? rawTrimmedName
         : `KARYAWAN ${empNo}`;
 
       // Antisipasi NIK Ganda antara HO dan Toko
@@ -324,22 +355,37 @@ const processBulkImport = async (rawData) => {
         unitId = unit.id;
       }
 
+      const targetEmpForPeriod = empMap.get(empNo) || null;
+      const incomingPeriodScore = (row.periodYear && row.periodMonth)
+        ? (row.periodYear * 100 + row.periodMonth)
+        : null;
+      const currentMaxScore = targetEmpForPeriod
+        ? (targetEmpForPeriod._latestPeriodScore ?? (targetEmpForPeriod.id ? latestPeriodByEmpId.get(targetEmpForPeriod.id) : null) ?? null)
+        : null;
+      const isOlderBackfill = Boolean(
+        targetEmpForPeriod &&
+        !targetEmpForPeriod._isNewPending &&
+        incomingPeriodScore !== null &&
+        currentMaxScore !== null &&
+        incomingPeriodScore < currentMaxScore
+      );
+
       if (safePosName) {
         let pos = posMap.get(safePosName);
         if (!pos) {
           const rand = Math.random().toString(36).substring(2, 6).toUpperCase();
           try {
             pos = await prisma.position.create({
-              data: { name: safePosName, code: `POS-${Date.now()}-${rand}`, employeeLevel: levelName }
+              data: { name: safePosName, code: `POS-${Date.now()}-${rand}`, employeeLevel: defaultPosLevel }
             });
           } catch (e) {
             pos = await prisma.position.findFirst({ where: { name: { equals: safePosName, mode: 'insensitive' } } });
             if (!pos) throw e;
           }
           posMap.set(safePosName, pos);
-        } else if (row.levelName && pos.employeeLevel !== levelName) {
-          pos.employeeLevel = levelName;
-          pendingPositionLevelUpdates.set(pos.id, levelName);
+        } else if (explicitLevelName && !isOlderBackfill && pos.employeeLevel !== explicitLevelName) {
+          pos.employeeLevel = explicitLevelName;
+          pendingPositionLevelUpdates.set(pos.id, explicitLevelName);
         }
         positionId = pos.id;
       }
@@ -427,44 +473,108 @@ const processBulkImport = async (rawData) => {
       const existingWrite = writesByEmpNo.get(empNo);
       const isNewEmployee = !targetEmp || targetEmp._isNewPending;
 
-      let mergedPayload;
-      if (!existingWrite) {
-        if (isNewEmployee) {
-          mergedPayload = { ...scalarPayload };
+      let rowMasterPatch;
+      if (isNewEmployee) {
+        if (!existingWrite) {
+          rowMasterPatch = { ...scalarPayload };
         } else {
-          mergedPayload = {
-            ...scalarPayload,
-            ...(normalizedGender ? {} : { gender: undefined }),
-            ...(validBirthDate ? {} : { birthDate: undefined }),
-            ...(normalizedEducation ? {} : { educationLevel: undefined }),
-            ...(hasExplicitJoinDate ? {} : { joinDate: undefined }),
-            ...(parsedSalary !== null ? {} : { baseSalary: undefined })
+          rowMasterPatch = {
+            employeeNo: empNo,
+            ...(!isPlaceholderFullName(fullName) || isPlaceholderFullName(existingWrite.payload.fullName) ? { fullName } : {}),
+            ...(normalizedGender ? { gender: normalizedGender } : {}),
+            ...(validBirthDate ? { birthDate: validBirthDate } : {}),
+            ...(normalizedEducation ? { educationLevel: normalizedEducation } : {}),
+            ...(empType ? { employmentType: empType } : {}),
+            ...(hasExplicitJoinDate ? { joinDate: validJoinDate } : {}),
+            endDate: validEndDate,
+            status: scalarPayload.status,
+            bpjsKetenagakerjaan: scalarPayload.bpjsKetenagakerjaan,
+            bpjsKesehatan: scalarPayload.bpjsKesehatan,
+            ...(parsedSalary !== null ? { baseSalary: parsedSalary } : {}),
+            ...(divisionId !== null ? { divisionId } : {}),
+            ...(departmentId !== null ? { departmentId } : {}),
+            ...(unitId !== null ? { UnitId: unitId } : {}),
+            ...(positionId !== null ? { positionId } : {}),
+            storeId: storeId ?? null
           };
         }
+      } else if (isOlderBackfill) {
+        // Upload data periode masa lalu (backfill): hanya lengkapi atribut Master yang masih kosong/placeholder,
+        // jangan timpa jabatan, organisasi, tanggal masuk baru, atau gaji terkini di Master Employee
+        rowMasterPatch = {
+          ...(isPlaceholderFullName(targetEmp.fullName) && !isPlaceholderFullName(fullName) ? { fullName } : {}),
+          ...(!targetEmp.gender && normalizedGender ? { gender: normalizedGender } : {}),
+          ...(!targetEmp.birthDate && validBirthDate ? { birthDate: validBirthDate } : {}),
+          ...(!targetEmp.educationLevel && normalizedEducation ? { educationLevel: normalizedEducation } : {}),
+          ...(!targetEmp.divisionId && divisionId !== null ? { divisionId } : {}),
+          ...(!targetEmp.departmentId && departmentId !== null ? { departmentId } : {}),
+          ...(!targetEmp.UnitId && unitId !== null ? { UnitId: unitId } : {}),
+          ...(!targetEmp.positionId && positionId !== null ? { positionId } : {}),
+          ...((targetEmp.baseSalary === null || targetEmp.baseSalary === undefined) && parsedSalary !== null ? { baseSalary: parsedSalary } : {})
+        };
       } else {
-        mergedPayload = {
-          ...existingWrite.payload,
-          ...scalarPayload,
-          ...(normalizedGender ? {} : { gender: existingWrite.payload.gender }),
-          ...(validBirthDate ? {} : { birthDate: existingWrite.payload.birthDate }),
-          ...(normalizedEducation ? {} : { educationLevel: existingWrite.payload.educationLevel }),
-          ...(hasExplicitJoinDate ? {} : { joinDate: existingWrite.payload.joinDate }),
-          ...(parsedSalary !== null ? {} : { baseSalary: existingWrite.payload.baseSalary })
+        // Upload periode berjalan / terbaru: perbarui Master Employee sambil menjaga nama asli & FK tidak terhapus sel kosong
+        const prevName = existingWrite?.payload?.fullName ?? targetEmp.fullName;
+        rowMasterPatch = {
+          employeeNo: empNo,
+          ...(!isPlaceholderFullName(fullName) || isPlaceholderFullName(prevName) ? { fullName } : {}),
+          ...(normalizedGender ? { gender: normalizedGender } : {}),
+          ...(validBirthDate ? { birthDate: validBirthDate } : {}),
+          ...(normalizedEducation ? { educationLevel: normalizedEducation } : {}),
+          ...(empType ? { employmentType: empType } : {}),
+          ...(hasExplicitJoinDate ? { joinDate: validJoinDate } : {}),
+          endDate: validEndDate,
+          status: scalarPayload.status,
+          bpjsKetenagakerjaan: scalarPayload.bpjsKetenagakerjaan,
+          bpjsKesehatan: scalarPayload.bpjsKesehatan,
+          ...(parsedSalary !== null ? { baseSalary: parsedSalary } : {}),
+          ...(divisionId !== null ? { divisionId } : {}),
+          ...(departmentId !== null ? { departmentId } : {}),
+          ...(unitId !== null ? { UnitId: unitId } : {}),
+          ...(positionId !== null ? { positionId } : {}),
+          storeId: storeId ?? null
         };
       }
 
+      const mergedPayload = existingWrite
+        ? { ...existingWrite.payload, ...rowMasterPatch }
+        : rowMasterPatch;
+
+      const nextLatestScore =
+        incomingPeriodScore !== null && (currentMaxScore === null || incomingPeriodScore > currentMaxScore)
+          ? incomingPeriodScore
+          : currentMaxScore;
+
+      const nextInMemoryEmp = isOlderBackfill
+        ? {
+            ...targetEmp,
+            _latestPeriodScore: nextLatestScore,
+            fullName: !isPlaceholderFullName(targetEmp.fullName) ? targetEmp.fullName : fullName,
+            gender: targetEmp.gender ?? normalizedGender ?? null,
+            birthDate: targetEmp.birthDate ?? validBirthDate ?? null,
+            educationLevel: targetEmp.educationLevel ?? normalizedEducation ?? null,
+            joinDate: targetEmp.joinDate ?? validJoinDate,
+            baseSalary: targetEmp.baseSalary ?? parsedSalary ?? null
+          }
+        : {
+            ...(targetEmp || { _isNewPending: true }),
+            _latestPeriodScore: nextLatestScore,
+            employeeNo: empNo,
+            fullName: !isPlaceholderFullName(fullName) ? fullName : (targetEmp?.fullName || fullName),
+            gender: normalizedGender ?? targetEmp?.gender ?? null,
+            birthDate: validBirthDate ?? targetEmp?.birthDate ?? null,
+            educationLevel: normalizedEducation ?? targetEmp?.educationLevel ?? null,
+            divisionId: divisionId ?? targetEmp?.divisionId ?? null,
+            departmentId: departmentId ?? targetEmp?.departmentId ?? null,
+            UnitId: unitId ?? targetEmp?.UnitId ?? null,
+            positionId: positionId ?? targetEmp?.positionId ?? null,
+            joinDate: hasExplicitJoinDate ? validJoinDate : (targetEmp?.joinDate ?? validJoinDate),
+            baseSalary: parsedSalary !== null ? parsedSalary : (targetEmp?.baseSalary ?? null),
+            storeId: storeId ?? null
+          };
+
       // Perbarui state in-memory agar baris berikutnya untuk NIK yang sama melihat nilai terbaru
-      empMap.set(empNo, {
-        ...(targetEmp || { _isNewPending: true }),
-        employeeNo: empNo,
-        fullName,
-        gender: normalizedGender ?? targetEmp?.gender ?? null,
-        birthDate: validBirthDate ?? targetEmp?.birthDate ?? null,
-        educationLevel: normalizedEducation ?? targetEmp?.educationLevel ?? null,
-        joinDate: hasExplicitJoinDate ? validJoinDate : (targetEmp?.joinDate ?? validJoinDate),
-        baseSalary: parsedSalary !== null ? parsedSalary : (targetEmp?.baseSalary ?? null),
-        storeId: storeId ?? null
-      });
+      empMap.set(empNo, nextInMemoryEmp);
 
       const resolvedBase = {
         employeeId: targetEmp && !targetEmp._isNewPending ? targetEmp.id : null,
@@ -473,27 +583,43 @@ const processBulkImport = async (rawData) => {
         departmentId,
         positionId,
         storeId,
-        employeeLevel: levelName,
+        employeeLevel: explicitLevelName,
         employmentType: empType,
         birthDate: validBirthDate ?? targetEmp?.birthDate ?? null,
         joinDate: hasExplicitJoinDate ? validJoinDate : (targetEmp?.joinDate ?? validJoinDate),
         endDate: validEndDate,
-        baseSalary: parsedSalary ?? (targetEmp?.baseSalary !== null && targetEmp?.baseSalary !== undefined ? Number(targetEmp.baseSalary) : null),
+        baseSalary: parsedSalary !== null
+          ? parsedSalary
+          : (!isOlderBackfill && targetEmp?.baseSalary !== null && targetEmp?.baseSalary !== undefined
+            ? Number(targetEmp.baseSalary)
+            : 0),
         bpjsKetenagakerjaan: Boolean(row.bpjsKetenagakerjaan),
         bpjsKesehatan: Boolean(row.bpjsKesehatan)
       };
 
       const rowMeta = { row, fullName, hasExplicitJoinDate, resolvedBase };
+      const fallbackSavedEmp = targetEmp && !targetEmp._isNewPending
+        ? {
+            id: targetEmp.id,
+            employeeNo: empNo,
+            birthDate: nextInMemoryEmp.birthDate,
+            joinDate: nextInMemoryEmp.joinDate,
+            baseSalary: nextInMemoryEmp.baseSalary
+          }
+        : null;
+
       if (!existingWrite) {
         writesByEmpNo.set(empNo, {
           empNo,
           isNew: isNewEmployee,
           dbId: targetEmp && !targetEmp._isNewPending ? targetEmp.id : null,
+          fallbackSavedEmp,
           payload: mergedPayload,
           rows: [rowMeta]
         });
       } else {
         existingWrite.payload = mergedPayload;
+        if (fallbackSavedEmp) existingWrite.fallbackSavedEmp = fallbackSavedEmp;
         existingWrite.rows.push(rowMeta);
       }
     } catch (error) {
@@ -586,9 +712,16 @@ const processBulkImport = async (rawData) => {
   // 5b. Update karyawan eksisting menggunakan FK skalar langsung (1 SQL UPDATE per karyawan, concurrency 10)
   await runInChunks(updateEntries, 10, async (entry) => {
     try {
+      const cleanPayload = Object.fromEntries(
+        Object.entries(entry.payload).filter(([, v]) => v !== undefined)
+      );
+      if (Object.keys(cleanPayload).length === 0 && entry.fallbackSavedEmp) {
+        applySuccess(entry, entry.fallbackSavedEmp);
+        return;
+      }
       const updated = await prisma.employee.update({
         where: { id: entry.dbId },
-        data: entry.payload,
+        data: cleanPayload,
         select: { id: true, employeeNo: true, birthDate: true, joinDate: true, baseSalary: true }
       });
       applySuccess(entry, updated);
