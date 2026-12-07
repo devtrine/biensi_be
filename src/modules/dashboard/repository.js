@@ -107,8 +107,8 @@ const getAttendanceByPeriod = async (periodId, scope = 'Corporate', year = null)
   return attendance;
 };
 
-// Ambil Sales per Periode normalnya ngambil data terakhir
-const getSalesByPeriod = async (periodId, year = null) => {
+// Ambil Sales murni untuk periode bulan terpilih (tanpa fallback ke bulan lain)
+const getSalesByPeriod = async (periodId, _year = null) => {
   const sales = periodId
     ? await prisma.salesMonthly.findMany({
         where: { periodId },
@@ -117,35 +117,10 @@ const getSalesByPeriod = async (periodId, year = null) => {
       })
     : [];
 
-  let validSales = sales.filter(s => {
+  return sales.filter(s => {
     const name = String(s.store?.storeName || '').toUpperCase().trim();
-    return name !== 'TOTAL' && name !== 'STORE SUDIRMAN';
+    return name !== 'TOTAL';
   });
-
-  if (validSales.length === 0 && year) {
-    const periodsInYear = await prisma.reportingPeriod.findMany({
-      where: { year: parseInt(year, 10) },
-      orderBy: { month: 'desc' }
-    });
-
-    for (const p of periodsInYear) {
-      const candidateSales = await prisma.salesMonthly.findMany({
-        where: { periodId: p.id },
-        include: { store: true },
-        orderBy: { netSales: 'desc' }
-      });
-      const filtered = candidateSales.filter(s => {
-        const name = String(s.store?.storeName || '').toUpperCase().trim();
-        return name !== 'TOTAL' && name !== 'STORE SUDIRMAN' && parseFloat(s.netSales || 0) > 0;
-      });
-      if (filtered.length > 0) {
-        validSales = filtered;
-        break;
-      }
-    }
-  }
-
-  return validSales;
 };
 
 // Ambil Realisasi Jumlah Produksi per Periode

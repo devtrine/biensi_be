@@ -550,10 +550,10 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
     repository.getProductionByPeriod(periodId, period.year, period.month)
   ]);
 
-  // [SYNC] Kecualikan baris TOTAL & STORE SUDIRMAN agar sama persis dengan getStorePerformanceDashboard
+  // Kecualikan baris rekap TOTAL agar tidak terjumlah ganda
   const totalSales = sales.reduce((sum, s) => {
     const cleanName = String(s.store?.storeName || '').toUpperCase().trim();
-    if (cleanName === 'TOTAL' || cleanName === 'STORE SUDIRMAN') return sum;
+    if (cleanName === 'TOTAL') return sum;
     return sum + parseFloat(s.netSales || 0);
   }, 0);
 
@@ -767,7 +767,8 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
       totalActualCost: totalActual,
       totalSales: totalSales,
       labourCostRatio: totalSales > 0 ? ((totalActual / totalSales) * 100).toFixed(2) + '%' : '0%',
-      revenuePerFte: snapshots.length > 0 ? (totalSales / snapshots.length).toFixed(2) : '0.00',
+      // Rumus: Total Nett Sales / Total HC bulan terpilih (HO + Store)
+      revenuePerFte: rawSnapshots.length > 0 ? (totalSales / rawSnapshots.length).toFixed(2) : '0.00',
       payrollMultiplier: totalActual > 0 ? Number((totalSales / totalActual).toFixed(2)) : 0,
       avgEmploymentCost: snapshots.length > 0 ? Math.round(totalActual / snapshots.length) : 0,
 
@@ -929,7 +930,7 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
   salesData.forEach((sale, idx) => {
     const storeName = sale.store?.storeName || '';
     const cleanName = storeName.toUpperCase().trim();
-    if (cleanName === 'TOTAL' || cleanName === 'STORE SUDIRMAN') return;
+    if (cleanName === 'TOTAL') return;
 
     const region = inferRegion(storeName, sale.store?.region);
     const storeType = inferStoreType(storeName, sale.store?.storeType);
@@ -988,7 +989,9 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
 
   const mgrAvg = managerCount > 0 ? (managerTenureSum / managerCount) : 0;
   const frontAvg = frontlineCount > 0 ? (frontlineTenureSum / frontlineCount) : 0;
-  const allEmployeesCount = allEmployees.length;
+  // Basis HC rasio Nett Sales / HC: hanya HC snapshot bulan terpilih (HO + Store),
+  // tidak memakai fallback master Employee (yang hanya berisi karyawan Toko saat ini).
+  const periodHeadcount = validSnapshots.length;
 
   return {
     success: true,
@@ -997,9 +1000,9 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
         totalSales: totalNetSales,
         targetAchievement: totalTargetSales > 0 ? ((totalNetSales / totalTargetSales) * 100).toFixed(1) + '%' : '0%',
         retailAssociates: storeEmployees.length,
-        totalEmployees: allEmployeesCount,
-        // Revisi 1: Total Sales / Total Headcount (All Karyawan HO + Toko)
-        revenuePerFte: allEmployeesCount > 0 ? Math.round(totalNetSales / allEmployeesCount) : 0,
+        totalEmployees: periodHeadcount,
+        // Revisi 1: Total Sales / Total Headcount bulan terpilih (All Karyawan HO + Toko)
+        revenuePerFte: periodHeadcount > 0 ? Math.round(totalNetSales / periodHeadcount) : 0,
         // Revisi 2: Total Sales / Total Labour Cost (All Karyawan HO + Toko)
         totalLabourCost: totalAllLabourCost,
         salesToLabourCostRatio: totalAllLabourCost > 0 ? Number((totalNetSales / totalAllLabourCost).toFixed(2)) : 0,
