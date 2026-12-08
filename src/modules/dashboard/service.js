@@ -2,7 +2,8 @@ const repository = require('./repository');
 const prisma = require('../../config/database');
 const {
   computeCompletedAgeYears,
-  computeTenureYearsDecimal
+  computeTenureYearsDecimal,
+  computeLegacyTenure36525
 } = require('../../utils/snapshotMetrics');
 
 // Helper deteksi Gender agar kebal terhadap variasi penulisan ("Laki-laki", "Laki - Laki", "Pria", "L", "M")
@@ -377,12 +378,14 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
   const byEmployeeLevel14 = {};
   STANDARD_LEVEL_ORDER.forEach(l => { byEmployeeLevel14[l] = 0; });
 
-  // 4 Tipe Kontrak
+  // 6 Tipe Kontrak / Status Karyawan (pisahkan Perbantuan & Borongan dari Internship sesuai rekap HR)
   const byEmploymentStandard = {
     pkwtt: 0,      // #18 Fulltime (TETAP)
     pkwt: 0,       // #19 Contract (KONTRAK)
     partTime: 0,   // #20 Part time (FREELANCE)
-    internship: 0  // #21 Internship (PERBANTUAN / MAGANG)
+    internship: 0, // #21 Internship (MAGANG / INTERN)
+    perbantuan: 0, // #21.1 Perbantuan
+    borongan: 0    // #21.2 Borongan
   };
 
   // Usia & Masa Kerja berdasarkan Kelompok Jabatan: Staff vs Leader vs Management
@@ -414,8 +417,9 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
     fallbackBudgetCost += bud;
     actualCost += act;
 
-    // Poin 2: Gender
-    if (isMaleGender(emp.gender)) byGender.LAKI_LAKI++;
+    // Poin 2: Gender (utamakan gender pada Snapshot periode terkait, fallback otomatis ke Master Employee untuk snapshot lama)
+    const effectiveGender = isSnap ? (item.gender || emp.gender) : emp.gender;
+    if (isMaleGender(effectiveGender)) byGender.LAKI_LAKI++;
     else byGender.PEREMPUAN++;
 
     // Poin 3: Usia (7 Kategori) - Utamakan nilai Snapshot, dengan koreksi otomatis bila snapshot lama masih memakai selisih tahun saja
@@ -455,12 +459,27 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
       else byAgeBracket.over60++;
     }
 
-    // Poin 4: Masa Kerja (6 Kategori) - Baca dari Snapshot periode terkait agar pembaruan kontrak/joinDate periode baru tidak merusak histori
+    // Poin 4: Masa Kerja (6 Kategori sesuai rumus Excel HR DATEDIF bulan penuh: <12, <36, <=60, <=84, <=120, >120 bln)
     let tenureVal = null;
     if (isSnap && item.tenureYears !== null && item.tenureYears !== undefined) {
       const snapTenNum = Number(item.tenureYears);
       if (!isNaN(snapTenNum)) {
-        tenureVal = Math.max(0, snapTenNum);
+        const legacyTen = emp.joinDate
+          ? computeLegacyTenure36525(emp.joinDate, periodYear, periodMonth)
+          : null;
+        const monthsBasedTen = emp.joinDate
+          ? computeTenureYearsDecimal(emp.joinDate, periodYear, periodMonth)
+          : null;
+        // Jika snapshot lama masih menyimpan rumus 365.25 dan joinDate Master belum berubah, upgrade otomatis ke DATEDIF("M")
+        if (
+          legacyTen !== null &&
+          monthsBasedTen !== null &&
+          Math.abs(snapTenNum - legacyTen) <= 0.02
+        ) {
+          tenureVal = monthsBasedTen;
+        } else {
+          tenureVal = Math.max(0, snapTenNum);
+        }
       }
     } else if (emp.joinDate) {
       tenureVal = computeTenureYearsDecimal(emp.joinDate, periodYear, periodMonth);
@@ -470,7 +489,7 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
       totalTenure += tenureVal;
       validTenureCount++;
       if (tenureVal < 1) byTenureBracket.under1Year++;
-      else if (tenureVal <= 3) byTenureBracket.tenure1To3Years++;
+      else if (tenureVal < 3) byTenureBracket.tenure1To3Years++;
       else if (tenureVal <= 5) byTenureBracket.tenure3To5Years++;
       else if (tenureVal <= 7) byTenureBracket.tenure5To7Years++;
       else if (tenureVal <= 10) byTenureBracket.tenure7To10Years++;
@@ -501,11 +520,13 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
       posGroupAcc[groupKey].tenCnt++;
     }
 
-    // Klasifikasi Tipe Kontrak
+    // Klasifikasi Tipe Kontrak (pisahkan Perbantuan & Borongan dari Internship)
     const empTypeStr = String((isSnap ? item.employmentType : emp.employmentType) || '').toUpperCase();
     if (empTypeStr.includes('TETAP') || empTypeStr.includes('PKWTT')) byEmploymentStandard.pkwtt++;
     else if (empTypeStr.includes('KONTRAK') || empTypeStr.includes('PKWT')) byEmploymentStandard.pkwt++;
     else if (empTypeStr.includes('FREELANCE') || empTypeStr.includes('PART')) byEmploymentStandard.partTime++;
+    else if (empTypeStr.includes('PERBANTUAN')) byEmploymentStandard.perbantuan++;
+    else if (empTypeStr.includes('BORONGAN')) byEmploymentStandard.borongan++;
     else byEmploymentStandard.internship++;
 
     // Akumulasi Data BPJS
@@ -708,7 +729,8 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
 
     const divName = (isSnap ? snap.division?.name : emp.division?.name) || 'Uncategorized';
     const deptName = (isSnap ? snap.department?.name : emp.department?.name) || 'Uncategorized';
-    const genderKey = isMaleGender(emp.gender) ? 'LAKI-LAKI' : 'PEREMPUAN';
+    const effectiveSnapGender = isSnap ? (snap.gender || emp.gender) : emp.gender;
+    const genderKey = isMaleGender(effectiveSnapGender) ? 'LAKI-LAKI' : 'PEREMPUAN';
     const status = (isSnap ? snap.employmentType : emp.employmentType) || 'Unknown';
 
     distribution.byDivision[divName] = (distribution.byDivision[divName] || 0) + 1;

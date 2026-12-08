@@ -250,6 +250,7 @@ model EmployeeMonthlySnapshot {
   departmentId        Int?     @map("department_id")
   positionId          Int?     @map("position_id")
   storeId             Int?     @map("store_id")
+  gender              String?  @db.VarChar(20)
   employeeLevel       String?  @map("employee_level") @db.VarChar(50)
   employmentType      String?  @map("employment_type") @db.VarChar(30)
   ageYears            Decimal? @map("age_years") @db.Decimal(5, 2)

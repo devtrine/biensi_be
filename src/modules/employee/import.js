@@ -657,6 +657,7 @@ const syncSnapshotsAfterEmployeeImport = async (formattedData) => {
           departmentId: resolved ? resolved.departmentId : emp.departmentId,
           positionId: resolved ? resolved.positionId : emp.positionId,
           storeId: resolved ? resolved.storeId : emp.storeId,
+          gender: resolved ? (resolved.gender ?? emp.gender ?? null) : (emp.gender ?? null),
           employeeLevel: resolved ? resolved.employeeLevel : (emp.position?.employeeLevel || null),
           employmentType: resolved ? resolved.employmentType : emp.employmentType,
           ageYears: computeCompletedAgeYears(rowBirthDate, period.year, period.month),

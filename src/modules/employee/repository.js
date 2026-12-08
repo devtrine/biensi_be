@@ -579,6 +579,7 @@ const processBulkImport = async (rawData) => {
       const resolvedBase = {
         employeeId: targetEmp && !targetEmp._isNewPending ? targetEmp.id : null,
         employeeNo: empNo,
+        gender: normalizedGender ?? targetEmp?.gender ?? null,
         divisionId,
         departmentId,
         positionId,

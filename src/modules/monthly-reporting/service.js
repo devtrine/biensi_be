@@ -132,6 +132,7 @@ const generateSnapshot = async (periodId) => {
       departmentId: emp.departmentId,
       positionId: emp.positionId,
       storeId: emp.storeId,
+      gender: emp.gender || null,
       employeeLevel: emp.position?.employeeLevel || null,
       employmentType: emp.employmentType,
       ageYears: period
@@ -316,7 +317,7 @@ const getDashboardSummary = async (periodId) => {
     // Variabel Penamaan Kategori (baca langsung dari Snapshot periode tersebut)
     const divName = snap.division?.name || 'Uncategorized';
     const deptName = snap.department?.name || 'Uncategorized';
-    const gender = emp.gender || 'Unknown';
+    const gender = snap.gender || emp.gender || 'Unknown';
     const status = snap.employmentType || 'Unknown';
 
     // B. Grouping Demografi (Hitungan Kepala)
