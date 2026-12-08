@@ -277,8 +277,6 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null) => {
     }),
     prisma.employee.findMany({
       where: {
-        status: 'ACTIVE',
-        baseSalary: { not: null },
         endDate: { lt: new Date() }
       },
       select: { id: true, storeId: true }

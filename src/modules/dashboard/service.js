@@ -378,14 +378,15 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
   const byEmployeeLevel14 = {};
   STANDARD_LEVEL_ORDER.forEach(l => { byEmployeeLevel14[l] = 0; });
 
-  // 6 Tipe Kontrak / Status Karyawan (pisahkan Perbantuan & Borongan dari Internship sesuai rekap HR)
+  // 7 Tipe Kontrak / Status Karyawan (pisahkan Perbantuan, Borongan, & Mitra dari Internship sesuai rekap HR)
   const byEmploymentStandard = {
     pkwtt: 0,      // #18 Fulltime (TETAP)
     pkwt: 0,       // #19 Contract (KONTRAK)
     partTime: 0,   // #20 Part time (FREELANCE)
     internship: 0, // #21 Internship (MAGANG / INTERN)
     perbantuan: 0, // #21.1 Perbantuan
-    borongan: 0    // #21.2 Borongan
+    borongan: 0,   // #21.2 Borongan
+    mitra: 0       // #21.3 Mitra
   };
 
   // Usia & Masa Kerja berdasarkan Kelompok Jabatan: Staff vs Leader vs Management
@@ -520,13 +521,14 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
       posGroupAcc[groupKey].tenCnt++;
     }
 
-    // Klasifikasi Tipe Kontrak (pisahkan Perbantuan & Borongan dari Internship)
+    // Klasifikasi Tipe Kontrak (pisahkan Perbantuan, Borongan, & Mitra dari Internship)
     const empTypeStr = String((isSnap ? item.employmentType : emp.employmentType) || '').toUpperCase();
     if (empTypeStr.includes('TETAP') || empTypeStr.includes('PKWTT')) byEmploymentStandard.pkwtt++;
     else if (empTypeStr.includes('KONTRAK') || empTypeStr.includes('PKWT')) byEmploymentStandard.pkwt++;
     else if (empTypeStr.includes('FREELANCE') || empTypeStr.includes('PART')) byEmploymentStandard.partTime++;
     else if (empTypeStr.includes('PERBANTUAN')) byEmploymentStandard.perbantuan++;
     else if (empTypeStr.includes('BORONGAN')) byEmploymentStandard.borongan++;
+    else if (empTypeStr.includes('MITRA')) byEmploymentStandard.mitra++;
     else byEmploymentStandard.internship++;
 
     // Akumulasi Data BPJS
