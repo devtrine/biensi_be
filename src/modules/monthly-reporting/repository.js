@@ -160,25 +160,35 @@ const getAllEmployeesNik = async () => {
 
 const bulkCreateSales = async (dataArray) => {
   if (!dataArray || dataArray.length === 0) return { count: 0 };
-  await prisma.$transaction(
-    dataArray.map(item =>
-      prisma.salesMonthly.upsert({
-        where: {
-          periodId_storeId: {
-            periodId: item.periodId,
-            storeId: item.storeId
-          }
-        },
-        update: {
-          salesQty: item.salesQty,
-          netSales: item.netSales,
-          ...(item.targetSales !== undefined ? { targetSales: item.targetSales } : {})
-        },
-        create: item
-      })
-    )
+
+  const affectedPeriodIds = Array.from(
+    new Set(dataArray.map(item => item.periodId).filter(Boolean))
   );
-  return { count: dataArray.length };
+
+  // Deduplikasi per (periodId, storeId) sebelum insert agar createMany deterministik
+  const dedupMap = new Map();
+  for (const item of dataArray) {
+    dedupMap.set(`${item.periodId}|${item.storeId}`, {
+      periodId: item.periodId,
+      storeId: item.storeId,
+      salesQty: item.salesQty ?? 0,
+      netSales: item.netSales ?? 0,
+      targetSales: item.targetSales ?? null
+    });
+  }
+  const normalizedRows = Array.from(dedupMap.values());
+
+  await prisma.$transaction([
+    prisma.salesMonthly.deleteMany({
+      where: { periodId: { in: affectedPeriodIds } }
+    }),
+    prisma.salesMonthly.createMany({
+      data: normalizedRows,
+      skipDuplicates: true
+    })
+  ]);
+
+  return { count: normalizedRows.length };
 };
 
 // DASHBOARD AGGREGATION QUERIES
