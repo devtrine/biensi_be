@@ -13,6 +13,8 @@ const ACTION_ALIASES = {
 // Modul sensitif yang dibatasi jika level akses Fase 1 adalah "RESTRICTED_READ" (Read Terbatas)
 const RESTRICTED_MODULES = ['labourCost', 'users', 'roles', 'masterData', 'activityLog', 'import'];
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const authenticate = async (req, res, next) => { // <-- Ubah jadi async
   try {
     const authHeader = req.headers.authorization;
@@ -23,11 +25,25 @@ const authenticate = async (req, res, next) => { // <-- Ubah jadi async
     const token = authHeader.split(' ')[1];
     const decoded = jwt.verify(token, process.env.JWT_SECRET);
 
-    // [BARU] Tarik Role & Permissions terbaru dari DB berdasarkan roleId di token
-    const userRole = await prisma.role.findUnique({
-      where: { id: decoded.roleId },
-      select: { name: true, permissions: true }
-    });
+    const hasUuidUserId = typeof decoded.id === 'string' && UUID_RE.test(decoded.id);
+
+    // [BARU] Tarik Role & Permissions terbaru serta status isActive user dari DB secara paralel
+    const [userRole, dbUser] = await Promise.all([
+      prisma.role.findUnique({
+        where: { id: decoded.roleId },
+        select: { name: true, permissions: true }
+      }),
+      hasUuidUserId
+        ? prisma.user.findUnique({
+            where: { id: decoded.id },
+            select: { isActive: true }
+          })
+        : Promise.resolve({ isActive: true })
+    ]);
+
+    if (hasUuidUserId && (!dbUser || dbUser.isActive === false)) {
+      return res.status(401).json({ success: false, message: 'Sesi tidak valid atau akun telah dinonaktifkan.' });
+    }
 
     if (!userRole) {
       return res.status(401).json({ success: false, message: 'Role pengguna tidak valid.' });
