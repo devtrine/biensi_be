@@ -1,5 +1,6 @@
 const service = require('./service');
 const { isSuperAdminRole } = require('../../middleware/auth');
+const { buildDashboardExcelBuffer, buildDashboardPdfBuffer } = require('../../utils/dashboardExport');
 
 // hak akses via controller karena di kompres jadi 1 endpoint
 const REDACTION_MAP = {
@@ -110,45 +111,49 @@ const deletePropertyByPath = (target, pathParts) => {
   }
 };
 
-const getSummary = async (req, res) => {
-  try {
-    const filters = {
-      year: req.query.year,
-      month: req.query.month,
-      scope: req.query.scope,
-      spYear: req.query.spYear,
-      division: req.query.division,
-      department: req.query.department,
-      storeType: req.query.storeType,
-      regional: req.query.regional
-    };
+const buildAuthorizedDashboardData = async (req) => {
+  const filters = {
+    year: req.query.year,
+    month: req.query.month,
+    scope: req.query.scope,
+    spYear: req.query.spYear,
+    division: req.query.division,
+    department: req.query.department,
+    storeType: req.query.storeType,
+    regional: req.query.regional
+  };
 
-    // 1. Ambil data utuh dari service
-    const data = await service.getMainExecutiveDashboard(filters);
+  // 1. Ambil data utuh dari service
+  const data = await service.getMainExecutiveDashboard(filters);
 
-    // 2. Identifikasi Role & Permissions dari req.user (hasil middleware auth)
-    const permissions = req.user?.permissions || {};
-    const modulesPerm = permissions.modules || permissions;
-    const accessLevel = String(permissions.accessLevel || 'RESTRICTED_READ').toUpperCase();
+  // 2. Identifikasi Role & Permissions dari req.user (hasil middleware auth)
+  const permissions = req.user?.permissions || {};
+  const modulesPerm = permissions.modules || permissions;
+  const accessLevel = String(permissions.accessLevel || 'RESTRICTED_READ').toUpperCase();
+  const isSuperAdmin = isSuperAdminRole(req.user?.roleId, req.user?.roleName);
 
-    const isSuperAdmin = isSuperAdminRole(req.user?.roleId, req.user?.roleName);
+  // 3. Jalankan Redaction Map secara dinamis
+  if (!isSuperAdmin) {
+    for (const [moduleName, pathsToDelete] of Object.entries(REDACTION_MAP)) {
+      const modConfig = modulesPerm[moduleName];
+      const canView = modConfig && typeof modConfig === 'object'
+        ? Boolean(modConfig.view || modConfig.lihat || modConfig.read)
+        : accessLevel === 'READ_WRITE' || accessLevel === 'READ';
 
-    // 3. Jalankan Redaction Map secara dinamis
-    if (!isSuperAdmin) {
-      for (const [moduleName, pathsToDelete] of Object.entries(REDACTION_MAP)) {
-        const modConfig = modulesPerm[moduleName];
-        const canView = modConfig && typeof modConfig === 'object'
-          ? Boolean(modConfig.view || modConfig.lihat || modConfig.read)
-          : accessLevel === 'READ_WRITE' || accessLevel === 'READ';
-
-        if (!canView) {
-          pathsToDelete.forEach(path => {
-            deletePropertyByPath(data, path.split('.'));
-          });
-        }
+      if (!canView) {
+        pathsToDelete.forEach(path => {
+          deletePropertyByPath(data, path.split('.'));
+        });
       }
     }
+  }
 
+  return data;
+};
+
+const getSummary = async (req, res) => {
+  try {
+    const data = await buildAuthorizedDashboardData(req);
     res.status(200).json({
       success: true,
       message: 'Executive Dashboard berhasil dimuat',
@@ -162,6 +167,42 @@ const getSummary = async (req, res) => {
   }
 };
 
+const exportDashboard = async (req, res) => {
+  try {
+    const format = String(req.query.format || 'xlsx').trim().toLowerCase();
+    if (format !== 'xlsx' && format !== 'pdf') {
+      return res.status(400).json({
+        success: false,
+        message: 'Format export tidak didukung. Gunakan format=xlsx atau format=pdf.'
+      });
+    }
+
+    const data = await buildAuthorizedDashboardData(req);
+    const yr = data.filters?.year || req.query.year || new Date().getFullYear();
+    const mo = String(data.filters?.month || req.query.month || (new Date().getMonth() + 1)).padStart(2, '0');
+    const sc = String(data.filters?.scope || req.query.scope || 'Corporate').replace(/[^a-zA-Z0-9_-]/g, '');
+    const baseName = `HR_Dashboard_Report_${yr}-${mo}_${sc}`;
+
+    if (format === 'pdf') {
+      const pdfBuffer = await buildDashboardPdfBuffer(data);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${baseName}.pdf"`);
+      return res.status(200).send(pdfBuffer);
+    }
+
+    const excelBuffer = await buildDashboardExcelBuffer(data);
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${baseName}.xlsx"`);
+    return res.status(200).send(excelBuffer);
+  } catch (error) {
+    return res.status(500).json({
+      success: false,
+      message: error.message
+    });
+  }
+};
+
 module.exports = {
-  getSummary
+  getSummary,
+  exportDashboard
 };
