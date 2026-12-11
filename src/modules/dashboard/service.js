@@ -5,6 +5,13 @@ const {
   computeTenureYearsDecimal,
   computeLegacyTenure36525
 } = require('../../utils/snapshotMetrics');
+const {
+  inferRegion,
+  inferStoreType,
+  normalizeOrgFilters,
+  matchesOrgFiltersRecord,
+  matchesStoreFiltersSale
+} = require('./filterHelpers');
 
 // Helper deteksi Gender agar kebal terhadap variasi penulisan ("Laki-laki", "Laki - Laki", "Pria", "L", "M")
 const isMaleGender = (rawGender) => {
@@ -21,8 +28,8 @@ const isMaleGender = (rawGender) => {
 
 // 14 Standarisasi Kelompok Jabatan Sesuai Data Berjalan
 const STANDARD_LEVEL_ORDER = [
-  'Direktur/CEO',
-  'GM/VP',
+  'CEO/Director',
+  'VP',
   'Manager',
   'Asst Man',
   'Head',
@@ -38,8 +45,8 @@ const STANDARD_LEVEL_ORDER = [
 ];
 
 const LEVEL_TO_GROUP = {
-  'Direktur/CEO': 'management',
-  'GM/VP': 'management',
+  'CEO/Director': 'management',
+  'VP': 'management',
   'Manager': 'management',
   'Asst Man': 'management',
   'Head': 'leader',
@@ -55,18 +62,24 @@ const LEVEL_TO_GROUP = {
 };
 
 const EXACT_LEVEL_MAP = {
-  'CEO': 'Direktur/CEO',
-  'CMO': 'Direktur/CEO',
-  'BOD': 'Direktur/CEO',
-  'DIREKTUR': 'Direktur/CEO',
-  'DIRECTOR': 'Direktur/CEO',
-  'DIREKTUR/CEO': 'Direktur/CEO',
-  'GM': 'GM/VP',
-  'VP': 'GM/VP',
-  'SVP': 'GM/VP',
-  'EVP': 'GM/VP',
-  'AVP': 'GM/VP',
-  'GM/VP': 'GM/VP',
+  'CEO': 'CEO/Director',
+  'CMO': 'CEO/Director',
+  'BOD': 'CEO/Director',
+  'DIREKTUR': 'CEO/Director',
+  'DIRECTOR': 'CEO/Director',
+  'DIREKTUR/CEO': 'CEO/Director',
+  'DIRECTOR/CEO': 'CEO/Director',
+  'CEO/DIRECTOR': 'CEO/Director',
+  'CEO/DIREKTUR': 'CEO/Director',
+  'GM': 'CEO/Director',
+  'GENERAL MANAGER': 'CEO/Director',
+  'GEN MGR': 'CEO/Director',
+  'GEN. MGR': 'CEO/Director',
+  'VP': 'VP',
+  'SVP': 'VP',
+  'EVP': 'VP',
+  'AVP': 'VP',
+  'GM/VP': 'VP',
   'MGR': 'Manager',
   'MANAGER': 'Manager',
   'ASMAN': 'Asst Man',
@@ -213,7 +226,7 @@ const classifyEmployeeLevel = (emp, item = null) => {
     cleanComb.includes('ART DIRECTOR') ||
     cleanComb.includes('DIRECTOR OF PHOTOGRAPHY');
 
-  // Deteksi General Manager atau Vice President (GM/VP)
+  // Deteksi Vice President (VP) terlebih dahulu agar tidak tertelan oleh kata 'PRESIDENT' di CEO/Director
   const isVP = (
     cleanComb.includes('VICE PRESIDENT') ||
     cleanComb.includes('VICE-PRESIDENT') ||
@@ -221,6 +234,11 @@ const classifyEmployeeLevel = (emp, item = null) => {
     /\b(VP|SVP|EVP|AVP)\b/.test(cleanComb)
   );
 
+  if (isVP) {
+    return 'VP';
+  }
+
+  // Deteksi General Manager (GM) -> digabung ke kategori CEO/Director
   const isGM = (
     cleanComb.includes('GENERAL MANAGER') ||
     cleanComb.includes('GEN MGR') ||
@@ -229,14 +247,10 @@ const classifyEmployeeLevel = (emp, item = null) => {
     deptStr.startsWith('GM ')
   );
 
-  // GM atau VP diprioritaskan lebih dulu agar tidak tertelan ke Direktur/CEO (misal karena kata 'PRESIDENT' di 'VICE PRESIDENT')
-  if (isVP || isGM) {
-    return 'GM/VP';
-  }
-
-  // Deteksi Direktur / CEO / CMO / BOD / Dewan Komisaris
+  // Deteksi Direktur / CEO / GM / CMO / BOD / Dewan Komisaris
   if (
-    !isCreativeOrArtDirector && (
+    isGM ||
+    (!isCreativeOrArtDirector && (
       cleanComb.includes('DIREKTUR') ||
       cleanComb.includes('DIRECTUR') ||
       cleanComb.includes('PRESIDENT DIRECTOR') ||
@@ -251,9 +265,9 @@ const classifyEmployeeLevel = (emp, item = null) => {
       cleanComb.includes('KOMISARIS') ||
       cleanComb.includes('COMMISSIONER') ||
       cleanComb.includes('COMMISIONER')
-    )
+    ))
   ) {
-    return 'Direktur/CEO';
+    return 'CEO/Director';
   }
 
   if (
@@ -503,8 +517,8 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
     const groupKey = LEVEL_TO_GROUP[levelCategory] || 'staff';
 
     // Legacy standard level mapping
-    if (levelCategory === 'Direktur/CEO') byLevelStandard.bodPlus++;
-    else if (levelCategory === 'GM/VP' || levelCategory === 'Manager') byLevelStandard.manager++;
+    if (levelCategory === 'CEO/Director') byLevelStandard.bodPlus++;
+    else if (levelCategory === 'VP' || levelCategory === 'Manager') byLevelStandard.manager++;
     else if (levelCategory === 'Asst Man') byLevelStandard.associateManager++;
     else if (levelCategory === 'Head') byLevelStandard.lead++;
     else if (levelCategory === 'Asst Head') byLevelStandard.associateLead++;
@@ -635,7 +649,7 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
   };
 };
 
-const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
+const getDashboardSummary = async (periodOrId, scope = 'Corporate', orgFilters = null) => {
   const period = typeof periodOrId === 'object' && periodOrId !== null
     ? periodOrId
     : await prisma.reportingPeriod.findUnique({ where: { id: periodOrId } });
@@ -646,7 +660,7 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
   });
 
   const periodId = period.id || null;
-  const [rawSnapshots, prevDecRawSnapshots, attendance, attendanceByScope, sales, productionRecord] = await Promise.all([
+  const [rawSnapshotsAll, prevDecRawSnapshotsAll, attendance, attendanceByScope, salesAll, productionRecord] = await Promise.all([
     repository.getMonthlySnapshots(periodId, period.year),
     prevDecPeriod ? repository.getMonthlySnapshots(prevDecPeriod.id, period.year - 1) : Promise.resolve([]),
     repository.getAttendanceByPeriod(periodId, scope, period.year),
@@ -654,6 +668,17 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
     repository.getSalesByPeriod(periodId, period.year),
     repository.getProductionByPeriod(periodId, period.year, period.month)
   ]);
+
+  const hasOrgFilters = Boolean(orgFilters && orgFilters.hasOrgFilters);
+  const rawSnapshots = hasOrgFilters
+    ? rawSnapshotsAll.filter(s => matchesOrgFiltersRecord(s, orgFilters))
+    : rawSnapshotsAll;
+  const prevDecRawSnapshots = hasOrgFilters
+    ? prevDecRawSnapshotsAll.filter(s => matchesOrgFiltersRecord(s, orgFilters))
+    : prevDecRawSnapshotsAll;
+  const sales = hasOrgFilters && orgFilters.hasStoreFilters
+    ? salesAll.filter(s => matchesStoreFiltersSale(s, orgFilters))
+    : salesAll;
 
   // Kecualikan baris rekap TOTAL agar tidak terjumlah ganda
   const totalSales = sales.reduce((sum, s) => {
@@ -893,14 +918,23 @@ const getDashboardSummary = async (periodOrId, scope = 'Corporate') => {
   };
 };
 
-const getStorePerformanceDashboard = async (periodId, year = null) => {
-  const [salesData, periodSnapshots] = await Promise.all([
+const getStorePerformanceDashboard = async (periodId, year = null, orgFilters = null) => {
+  const [rawSalesData, periodSnapshots] = await Promise.all([
     repository.getSalesByPeriod(periodId, year),
     repository.getMonthlySnapshots(periodId, year)
   ]);
 
+  const hasOrgFilters = Boolean(orgFilters && orgFilters.hasOrgFilters);
+  const salesData = hasOrgFilters && orgFilters.hasStoreFilters
+    ? rawSalesData.filter(s => matchesStoreFiltersSale(s, orgFilters))
+    : rawSalesData;
+
   // 1. Normalisasi seluruh karyawan aktif (HO + Toko) dengan aturan salary yang identik dengan getDashboardSummary
-  const validSnapshots = periodSnapshots.filter(s => s.employee);
+  const baseValidSnapshots = periodSnapshots.filter(s => s.employee);
+  const validSnapshots = hasOrgFilters
+    ? baseValidSnapshots.filter(s => matchesOrgFiltersRecord(s, orgFilters))
+    : baseValidSnapshots;
+
   let allEmployees = [];
   if (validSnapshots.length > 0) {
     allEmployees = validSnapshots.map(s => {
@@ -925,7 +959,7 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
         tenureYears: s.tenureYears
       };
     });
-  } else {
+  } else if (!hasOrgFilters) {
     const fallbackActive = await repository.getActiveEmployeesForSnapshot();
     allEmployees = fallbackActive.map(emp => ({
       ...emp,
@@ -940,21 +974,6 @@ const getStorePerformanceDashboard = async (periodId, year = null) => {
   const today = new Date();
   let totalNetSales = 0;
   let totalTargetSales = 0;
-
-  const inferRegion = (storeName, dbRegion) => {
-    if (dbRegion && ['BARAT', 'TIMUR'].includes(dbRegion.toUpperCase())) return dbRegion.toUpperCase();
-    const name = String(storeName || '').toUpperCase();
-    const timurKeywords = ['SEMARANG', 'SMG', 'SOLO', 'SIDOARJO', 'JOMBANG', 'TUBAN', 'SALATIGA', 'CENDRAWASIH', 'MKS', 'MAKASSAR'];
-    return timurKeywords.some(k => name.includes(k)) ? 'TIMUR' : 'BARAT';
-  };
-
-  const inferStoreType = (storeName, dbType) => {
-    if (dbType) return dbType.toUpperCase();
-    const name = String(storeName || '').toUpperCase();
-    if (name.startsWith('FS ')) return 'FAMILY STORE';
-    if (name.startsWith('SHOWROOM')) return 'SHOWROOM';
-    return 'COUNTER';
-  };
 
   const regionalData = {
     BARAT: { storeCount: 0, headcount: 0, totalAge: 0, validAgeCount: 0, totalTenure: 0, validTenureCount: 0, sales: 0, target: 0 },
@@ -1167,17 +1186,25 @@ const normalizeTurnoverMovement = (m) => {
   return { type: effectiveType, reason: effectiveReason };
 };
 
-const getTurnoverDashboard = async (year, month, scope = 'Corporate') => {
+const getTurnoverDashboard = async (year, month, scope = 'Corporate', orgFilters = null) => {
   const numYear = parseInt(year, 10) || new Date().getFullYear();
   const numMonth = parseInt(month, 10) || (new Date().getMonth() + 1);
 
   const startDateYTD = new Date(Date.UTC(numYear, 0, 1, 0, 0, 0));
   const endDate = new Date(Date.UTC(numYear, numMonth, 0, 23, 59, 59, 999));
 
-  const [movements, allMovementsForMatrix] = await Promise.all([
+  const [rawMovements, rawAllMovementsForMatrix] = await Promise.all([
     repository.getTurnoverMovements(startDateYTD, endDate, scope),
     repository.getTurnoverMovements(startDateYTD, endDate, 'Corporate')
   ]);
+
+  const hasOrgFilters = Boolean(orgFilters && orgFilters.hasOrgFilters);
+  const movements = hasOrgFilters
+    ? rawMovements.filter(m => matchesOrgFiltersRecord(m, orgFilters))
+    : rawMovements;
+  const allMovementsForMatrix = hasOrgFilters
+    ? rawAllMovementsForMatrix.filter(m => matchesOrgFiltersRecord(m, orgFilters))
+    : rawAllMovementsForMatrix;
 
   const isSelectedMonth = (m) => {
     const d = new Date(m.movementDate);
@@ -1323,10 +1350,11 @@ const getTurnoverDashboard = async (year, month, scope = 'Corporate') => {
 };
 
 const getMainExecutiveDashboard = async (filters = {}) => {
-const year = parseInt(filters.year, 10) || new Date().getFullYear();
+  const year = parseInt(filters.year, 10) || new Date().getFullYear();
   const month = parseInt(filters.month, 10) || new Date().getMonth() + 1;
   const scope = filters.scope || 'Corporate';
   const spYear = filters.spYear || null; // [FIX] Terima filter tahun SP ('ALL' atau tahun tertentu)
+  const orgFilters = normalizeOrgFilters(filters);
 
   const period = await repository.getPeriodByDate(year, month);
   if (!period) {
@@ -1335,10 +1363,10 @@ const year = parseInt(filters.year, 10) || new Date().getFullYear();
 
   // Jalankan secara paralel (termasuk menarik ringkasan SP, Hubungan Industrial, Perizinan WLKP/PP/K3, daftar tahun dinamis, & data produksi tahunan)
   const [summaryData, storeData, turnoverData, industrialAndSp, availableYears, productionByYear] = await Promise.all([
-    getDashboardSummary(period, scope),
-    getStorePerformanceDashboard(period.id, year),
-    getTurnoverDashboard(year, month, scope),
-    repository.getIndustrialAndSpSummary(year, month, spYear),
+    getDashboardSummary(period, scope, orgFilters),
+    getStorePerformanceDashboard(period.id, year, orgFilters),
+    getTurnoverDashboard(year, month, scope, orgFilters),
+    repository.getIndustrialAndSpSummary(year, month, spYear, orgFilters),
     repository.getAvailableYears(),
     repository.getProductionByYear(year)
   ]);
@@ -1374,11 +1402,18 @@ const year = parseInt(filters.year, 10) || new Date().getFullYear();
   });
 
   const trajectoryPeriodIds = trajectoryPeriods.map(p => p.id);
-  const trajectorySnapshots = await prisma.employeeMonthlySnapshot.findMany({
+  const trajectorySnapshotsRaw = await prisma.employeeMonthlySnapshot.findMany({
     where: { periodId: { in: trajectoryPeriodIds } },
     select: {
       periodId: true,
       storeId: true,
+      ...(orgFilters.hasOrgFilters
+        ? {
+            division: { select: { name: true } },
+            department: { select: { name: true } },
+            store: { select: { storeName: true, storeType: true, region: true } }
+          }
+        : {}),
       employee: {
         select: {
           id: true,
@@ -1387,6 +1422,20 @@ const year = parseInt(filters.year, 10) || new Date().getFullYear();
       }
     }
   });
+
+  const normTrajectoryScope = String(scope || 'CORPORATE').toUpperCase();
+  const trajectorySnapshots = orgFilters.hasOrgFilters
+    ? trajectorySnapshotsRaw.filter(s => {
+        if (!s.employee) return false;
+        const hasStore = s.storeId !== null;
+        if (normTrajectoryScope.includes('HQ') || normTrajectoryScope.includes('PUSAT') || normTrajectoryScope === 'HO') {
+          if (hasStore) return false;
+        } else if (normTrajectoryScope.includes('STORE') || normTrajectoryScope.includes('RITEL') || normTrajectoryScope === 'TOKO') {
+          if (!hasStore) return false;
+        }
+        return matchesOrgFiltersRecord(s, orgFilters);
+      })
+    : trajectorySnapshotsRaw;
 
   const periodSnapMap = {};
   trajectorySnapshots.forEach(s => {
@@ -1433,7 +1482,19 @@ const year = parseInt(filters.year, 10) || new Date().getFullYear();
     .sort((a, b) => a.month - b.month);
 
   return {
-    filters: { year, month, scope },
+    filters: {
+      year,
+      month,
+      scope,
+      ...(orgFilters.hasOrgFilters
+        ? {
+            division: orgFilters.division,
+            department: orgFilters.department,
+            storeType: orgFilters.storeType,
+            regional: orgFilters.regional
+          }
+        : {})
+    },
     availableYears,
     summary: summaryData,
     storePerformance: storeData.data,
@@ -1449,5 +1510,6 @@ module.exports = {
   getDashboardSummary,
   getStorePerformanceDashboard,
   getTurnoverDashboard,
-  getMainExecutiveDashboard
+  getMainExecutiveDashboard,
+  classifyEmployeeLevel
 };

@@ -116,7 +116,11 @@ const getSummary = async (req, res) => {
       year: req.query.year,
       month: req.query.month,
       scope: req.query.scope,
-      spYear: req.query.spYear
+      spYear: req.query.spYear,
+      division: req.query.division,
+      department: req.query.department,
+      storeType: req.query.storeType,
+      regional: req.query.regional
     };
 
     // 1. Ambil data utuh dari service
