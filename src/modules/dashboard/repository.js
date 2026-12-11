@@ -1,4 +1,5 @@
 const prisma = require('../../config/database');
+const { matchesOrgFiltersRecord } = require('./filterHelpers');
 
 // Ambil Periode berdasarkan Tahun & Bulan
 const getPeriodByDate = async (year, month) => {
@@ -193,8 +194,16 @@ const getTurnoverMovements = async (startDate, endDate, scope = 'Corporate') => 
   return await prisma.employeeMovement.findMany({
     where: whereClause,
     include: {
-      employee: { include: { position: true } },
+      employee: {
+        include: {
+          position: true,
+          division: true,
+          department: true,
+          store: true
+        }
+      },
       store: true,
+      division: true,
       department: true
     }
   });
@@ -234,7 +243,7 @@ const getAttendanceBothScopes = async (periodId, year = null) => {
 
 // Ambil Ringkasan SP Toko, SP HO, Bipartit, Kontrak Lewat Jatuh Tempo, & Perizinan (WLKP/PP/K3)
 // Ambil Ringkasan SP Toko, SP HO, Bipartit, Kontrak Lewat Jatuh Tempo, & Perizinan (WLKP/PP/K3)
-const getIndustrialAndSpSummary = async (year, month = null, spYear = null) => {
+const getIndustrialAndSpSummary = async (year, month = null, spYear = null, orgFilters = null) => {
   const numYear = parseInt(year, 10) || new Date().getFullYear();
   const numMonth = month ? parseInt(month, 10) : 12;
   const refDate = new Date(Date.UTC(numYear, numMonth, 0, 23, 59, 59));
@@ -244,7 +253,7 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null) => {
   const isAllSpYear = String(spYear || '').toUpperCase() === 'ALL';
   const targetSpYear = !isAllSpYear ? (parseInt(spYear, 10) || numYear) : null;
 
-  const [allSpStoreRecords, allDiscCases, irCases, overdueContracts, compliances] = await Promise.all([
+  const [rawSpStoreRecords, rawDiscCases, rawIrCases, rawOverdueContracts, compliances] = await Promise.all([
     prisma.spAggregateMonthly.findMany({
       where: {
         scope: 'STORE'
@@ -256,7 +265,18 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null) => {
       where: {
         category: { not: 'Fraud & Audit' }
       },
-      include: { store: true }
+      include: {
+        store: true,
+        division: true,
+        department: true,
+        employee: {
+          include: {
+            division: true,
+            department: true,
+            store: true
+          }
+        }
+      }
     }),
     prisma.industrialRelationCase.findMany({
       where: {
@@ -273,7 +293,16 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null) => {
           }
         ]
       },
-      include: { employee: true, store: true }
+      include: {
+        employee: {
+          include: {
+            division: true,
+            department: true,
+            store: true
+          }
+        },
+        store: true
+      }
     }),
     // [FIX] Kontrak lewat jatuh tempo disaring per periode terpilih (snapshot bulan/tahun terpilih),
     // bukan akumulasi seluruh data Master Employee lintas tahun.
@@ -287,14 +316,71 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null) => {
           endDate: { lt: refDate }
         }
       },
-      select: { employeeId: true, storeId: true },
+      select: {
+        employeeId: true,
+        storeId: true,
+        division: { select: { name: true } },
+        department: { select: { name: true } },
+        store: { select: { storeName: true, storeType: true, region: true } }
+      },
       distinct: ['employeeId']
-    }).then(rows => rows.map(r => ({ id: r.employeeId, storeId: r.storeId }))),
+    }),
     prisma.storeCompliance.findMany({
       include: { store: true },
       orderBy: { createdAt: 'desc' }
     })
   ]);
+
+  const hasOrgFilters = Boolean(orgFilters && orgFilters.hasOrgFilters);
+  const allDiscCases = hasOrgFilters
+    ? rawDiscCases.filter(c => matchesOrgFiltersRecord(c, orgFilters))
+    : rawDiscCases;
+  const irCases = hasOrgFilters
+    ? rawIrCases.filter(c => matchesOrgFiltersRecord(c, orgFilters))
+    : rawIrCases;
+  const overdueContracts = (hasOrgFilters
+    ? rawOverdueContracts.filter(r => matchesOrgFiltersRecord(r, orgFilters))
+    : rawOverdueContracts
+  ).map(r => ({ id: r.employeeId, storeId: r.storeId }));
+
+  const allSpStoreRecords = (() => {
+    if (!hasOrgFilters) return rawSpStoreRecords;
+    if (orgFilters.hasHqFilters || orgFilters.storeType) return [];
+    if (!orgFilters.regional) return rawSpStoreRecords;
+
+    return rawSpStoreRecords
+      .map(r => {
+        const brk = r.breakdown || {};
+        const regMap = brk.byRegion || {};
+        const regCount = orgFilters.regional === 'BARAT' ? (regMap.barat || 0) : (regMap.timur || 0);
+        if (!regCount || !r.totalSpIssued) return null;
+        const ratio = regCount / r.totalSpIssued;
+        const scaledTata = Math.round((r.tataTertibCount || 0) * ratio);
+        const scaledNonTata = Math.max(0, regCount - scaledTata);
+        return {
+          ...r,
+          totalSpIssued: regCount,
+          tataTertibCount: scaledTata,
+          nonTataTertibCount: scaledNonTata,
+          breakdown: {
+            ...brk,
+            byRegion: {
+              barat: orgFilters.regional === 'BARAT' ? regCount : 0,
+              timur: orgFilters.regional === 'TIMUR' ? regCount : 0
+            },
+            bySpLevel: brk.bySpLevel
+              ? {
+                  sp1: Math.round((brk.bySpLevel.sp1 || 0) * ratio),
+                  sp2: Math.round((brk.bySpLevel.sp2 || 0) * ratio),
+                  sp3: Math.round((brk.bySpLevel.sp3 || 0) * ratio),
+                  phk: Math.round((brk.bySpLevel.phk || 0) * ratio)
+                }
+              : undefined
+          }
+        };
+      })
+      .filter(Boolean);
+  })();
 
   const isCaseActiveAtDate = (c, compareDate) => {
     const stUpper = String(c.status || '').toUpperCase();
