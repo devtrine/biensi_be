@@ -564,19 +564,34 @@ const processExcelImport = async (filePathOrWorkbook, originalFilename = '', opt
 const syncSnapshotsAfterEmployeeImport = async (formattedData) => {
   const warnings = [];
   try {
-    // 1. Kumpulkan semua periode unik (Tahun & Bulan) yang valid (tahun >= 2020)
+    // 1. Kumpulkan semua periode unik (Tahun & Bulan) yang valid (tahun >= 2020) beserta jumlah barisnya
     const periodMap = new Map();
     for (const row of formattedData) {
       // [FIX] Cegah pembuatan reportingPeriod dengan tahun tidak wajar
       if (row.periodYear && row.periodYear >= 2020 && row.periodYear <= 2100 && row.periodMonth) {
         const key = `${row.periodYear}-${row.periodMonth}`;
-        periodMap.set(key, { year: row.periodYear, month: row.periodMonth });
+        const entry = periodMap.get(key) || { year: row.periodYear, month: row.periodMonth, count: 0 };
+        entry.count++;
+        periodMap.set(key, entry);
       }
     }
 
     if (periodMap.size === 0) {
       const now = new Date();
-      periodMap.set(`${now.getFullYear()}-${now.getMonth() + 1}`, { year: now.getFullYear(), month: now.getMonth() + 1 });
+      periodMap.set(`${now.getFullYear()}-${now.getMonth() + 1}`, {
+        year: now.getFullYear(),
+        month: now.getMonth() + 1,
+        count: formattedData.length
+      });
+    }
+
+    // [FIX] Guard lintas-bulan: jika dalam satu file ada mayoritas satu periode dan hanya segelintir
+    // baris nyasar berbulan lain (mis. 1 baris Agustus di file September), jangan timpa snapshot bulan lain.
+    let primaryPeriod = null;
+    for (const entry of periodMap.values()) {
+      if (!primaryPeriod || entry.count > primaryPeriod.count) {
+        primaryPeriod = entry;
+      }
     }
 
     // 2. Kumpulkan semua ID & NIK yang ada di file Excel dan ambil data employee dari database
@@ -609,7 +624,21 @@ const syncSnapshotsAfterEmployeeImport = async (formattedData) => {
     }
 
     // 3. Loop per periode bulan yang ada di file Excel
-    for (const { year: yr, month: m } of periodMap.values()) {
+    for (const { year: yr, month: m, count: periodRowCount } of periodMap.values()) {
+      if (
+        periodMap.size > 1 &&
+        primaryPeriod &&
+        (yr !== primaryPeriod.year || m !== primaryPeriod.month) &&
+        periodRowCount < Math.max(5, Math.floor(primaryPeriod.count * 0.2))
+      ) {
+        const strayLabel = `${MONTH_NAMES[m - 1] || m} ${yr}`;
+        const primaryLabel = `${MONTH_NAMES[primaryPeriod.month - 1] || primaryPeriod.month} ${primaryPeriod.year}`;
+        warnings.push(
+          `Periode nyasar ${strayLabel} (${periodRowCount} baris) dilewati agar tidak menimpa snapshot yang sudah ada (periode utama file: ${primaryLabel}, ${primaryPeriod.count} baris).`
+        );
+        continue;
+      }
+
       let period = await prisma.reportingPeriod.findFirst({
         where: { year: yr, month: m }
       });

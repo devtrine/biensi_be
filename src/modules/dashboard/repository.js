@@ -275,12 +275,21 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null) => {
       },
       include: { employee: true, store: true }
     }),
-    prisma.employee.findMany({
+    // [FIX] Kontrak lewat jatuh tempo disaring per periode terpilih (snapshot bulan/tahun terpilih),
+    // bukan akumulasi seluruh data Master Employee lintas tahun.
+    prisma.employeeMonthlySnapshot.findMany({
       where: {
-        endDate: { lt: new Date() }
+        period: {
+          year: numYear,
+          ...(month ? { month: numMonth } : {})
+        },
+        employee: {
+          endDate: { lt: refDate }
+        }
       },
-      select: { id: true, storeId: true }
-    }),
+      select: { employeeId: true, storeId: true },
+      distinct: ['employeeId']
+    }).then(rows => rows.map(r => ({ id: r.employeeId, storeId: r.storeId }))),
     prisma.storeCompliance.findMany({
       include: { store: true },
       orderBy: { createdAt: 'desc' }

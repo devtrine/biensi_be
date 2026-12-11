@@ -589,11 +589,7 @@ const processBulkImport = async (rawData) => {
         birthDate: validBirthDate ?? targetEmp?.birthDate ?? null,
         joinDate: hasExplicitJoinDate ? validJoinDate : (targetEmp?.joinDate ?? validJoinDate),
         endDate: validEndDate,
-        baseSalary: parsedSalary !== null
-          ? parsedSalary
-          : (!isOlderBackfill && targetEmp?.baseSalary !== null && targetEmp?.baseSalary !== undefined
-            ? Number(targetEmp.baseSalary)
-            : 0),
+        baseSalary: parsedSalary !== null ? parsedSalary : 0,
         bpjsKetenagakerjaan: Boolean(row.bpjsKetenagakerjaan),
         bpjsKesehatan: Boolean(row.bpjsKesehatan)
       };
