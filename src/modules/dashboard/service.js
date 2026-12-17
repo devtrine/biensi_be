@@ -437,7 +437,11 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
     if (isMaleGender(effectiveGender)) byGender.LAKI_LAKI++;
     else byGender.PEREMPUAN++;
 
-    // Poin 3: Usia (7 Kategori) - Utamakan nilai Snapshot, dengan koreksi otomatis bila snapshot lama masih memakai selisih tahun saja
+    // Poin 3: Usia (7 Kategori) - Utamakan nilai Snapshot; koreksi legacy hanya untuk snapshot lama sebelum patch 9 Des 2026
+    const SNAPSHOT_PATCH_CUTOFF_MS = Date.UTC(2026, 11, 9, 0, 0, 0);
+    const snapCreatedMs = item?.createdAt ? new Date(item.createdAt).getTime() : NaN;
+    const isPostPatchSnapshot = !Number.isNaN(snapCreatedMs) && snapCreatedMs >= SNAPSHOT_PATCH_CUTOFF_MS;
+
     let ageVal = null;
     const completedAgeFromBirth = emp.birthDate
       ? computeCompletedAgeYears(emp.birthDate, periodYear, periodMonth)
@@ -448,6 +452,7 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
         ? (periodYear - new Date(emp.birthDate).getUTCFullYear())
         : null;
       if (
+        !isPostPatchSnapshot &&
         !isNaN(snapAgeNum) &&
         completedAgeFromBirth !== null &&
         legacyYearOnlyAge !== null &&
@@ -485,8 +490,9 @@ const summarizeEmployeeGroup = (empList, periodYear, periodMonth, totalSales = 0
         const monthsBasedTen = emp.joinDate
           ? computeTenureYearsDecimal(emp.joinDate, periodYear, periodMonth)
           : null;
-        // Jika snapshot lama masih menyimpan rumus 365.25 dan joinDate Master belum berubah, upgrade otomatis ke DATEDIF("M")
+        // Jika snapshot lama sebelum patch masih menyimpan rumus 365.25 dan joinDate Master belum berubah, upgrade otomatis ke DATEDIF("M")
         if (
+          !isPostPatchSnapshot &&
           legacyTen !== null &&
           monthsBasedTen !== null &&
           Math.abs(snapTenNum - legacyTen) <= 0.02

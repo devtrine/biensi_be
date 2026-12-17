@@ -695,7 +695,8 @@ const syncSnapshotsAfterEmployeeImport = async (formattedData) => {
           bpjsKetenagakerjaan: resolved ? Boolean(resolved.bpjsKetenagakerjaan) : Boolean(emp.bpjsKetenagakerjaan),
           bpjsKesehatan: resolved ? Boolean(resolved.bpjsKesehatan) : Boolean(emp.bpjsKesehatan),
           budgetLabourCost: rowSalary,
-          actualLabourCost: null
+          actualLabourCost: null,
+          createdAt: new Date()
         });
       }
 

@@ -304,26 +304,20 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null, orgF
         store: true
       }
     }),
-    // [FIX] Kontrak lewat jatuh tempo disaring per periode terpilih (snapshot bulan/tahun terpilih),
-    // bukan akumulasi seluruh data Master Employee lintas tahun.
-    prisma.employeeMonthlySnapshot.findMany({
+    // [FIX] Sesuai permintaan terbaru klien: tampilkan karyawan habis kontrak yang masih berstatus ACTIVE
+    // pada kondisi terkini / bulan terakhir saja (tidak disaring per-bulan historis).
+    prisma.employee.findMany({
       where: {
-        period: {
-          year: numYear,
-          ...(month ? { month: numMonth } : {})
-        },
-        employee: {
-          endDate: { lt: refDate }
-        }
+        status: 'ACTIVE',
+        endDate: { lt: new Date() }
       },
       select: {
-        employeeId: true,
+        id: true,
         storeId: true,
         division: { select: { name: true } },
         department: { select: { name: true } },
         store: { select: { storeName: true, storeType: true, region: true } }
-      },
-      distinct: ['employeeId']
+      }
     }),
     prisma.storeCompliance.findMany({
       include: { store: true },
@@ -341,7 +335,7 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null, orgF
   const overdueContracts = (hasOrgFilters
     ? rawOverdueContracts.filter(r => matchesOrgFiltersRecord(r, orgFilters))
     : rawOverdueContracts
-  ).map(r => ({ id: r.employeeId, storeId: r.storeId }));
+  ).map(r => ({ id: r.id, storeId: r.storeId }));
 
   const allSpStoreRecords = (() => {
     if (!hasOrgFilters) return rawSpStoreRecords;
