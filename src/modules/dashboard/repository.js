@@ -253,6 +253,21 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null, orgF
   const isAllSpYear = String(spYear || '').toUpperCase() === 'ALL';
   const targetSpYear = !isAllSpYear ? (parseInt(spYear, 10) || numYear) : null;
 
+  // [FIX] Opsi 2: Kontrak lewat jatuh tempo hanya ditampilkan pada periode bulan terakhir yang sudah diunggah,
+  // dengan batas tanggal sampai akhir bulan tersebut (tidak menarik tanggal kalender bulan berikutnya).
+  const latestSnapPeriod = await prisma.reportingPeriod.findFirst({
+    where: { employeeSnaps: { some: {} } },
+    orderBy: [{ year: 'desc' }, { month: 'desc' }]
+  });
+  const isLatestPeriodSelected = Boolean(
+    latestSnapPeriod &&
+    latestSnapPeriod.year === numYear &&
+    (!month || latestSnapPeriod.month === numMonth)
+  );
+  const latestPeriodEnd = latestSnapPeriod
+    ? new Date(Date.UTC(latestSnapPeriod.year, latestSnapPeriod.month, 0, 23, 59, 59))
+    : refDate;
+
   const [rawSpStoreRecords, rawDiscCases, rawIrCases, rawOverdueContracts, compliances] = await Promise.all([
     prisma.spAggregateMonthly.findMany({
       where: {
@@ -304,21 +319,24 @@ const getIndustrialAndSpSummary = async (year, month = null, spYear = null, orgF
         store: true
       }
     }),
-    // [FIX] Sesuai permintaan terbaru klien: tampilkan karyawan habis kontrak yang masih berstatus ACTIVE
-    // pada kondisi terkini / bulan terakhir saja (tidak disaring per-bulan historis).
-    prisma.employee.findMany({
-      where: {
-        status: 'ACTIVE',
-        endDate: { lt: new Date() }
-      },
-      select: {
-        id: true,
-        storeId: true,
-        division: { select: { name: true } },
-        department: { select: { name: true } },
-        store: { select: { storeName: true, storeType: true, region: true } }
-      }
-    }),
+    isLatestPeriodSelected
+      ? prisma.employeeMonthlySnapshot.findMany({
+          where: {
+            periodId: latestSnapPeriod.id,
+            employee: {
+              endDate: { lte: latestPeriodEnd }
+            }
+          },
+          select: {
+            employeeId: true,
+            storeId: true,
+            division: { select: { name: true } },
+            department: { select: { name: true } },
+            store: { select: { storeName: true, storeType: true, region: true } }
+          },
+          distinct: ['employeeId']
+        }).then(rows => rows.map(r => ({ id: r.employeeId, storeId: r.storeId, division: r.division, department: r.department, store: r.store })))
+      : Promise.resolve([]),
     prisma.storeCompliance.findMany({
       include: { store: true },
       orderBy: { createdAt: 'desc' }
